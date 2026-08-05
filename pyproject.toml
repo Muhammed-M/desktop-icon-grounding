@@ -21,6 +21,3 @@ dependencies = [
 [project.scripts]
 # Run the full Notepad automation
 automate = "src.orchestrator:main"
-
-[tool.uv]
-dev-dependencies = []
