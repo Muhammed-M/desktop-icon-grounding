@@ -21,8 +21,8 @@ from langgraph.graph import END, StateGraph
 
 from .actions import double_click, hotkey, press, type_text, click
 from .annotate import save_annotation
-from .app_state import wait_for_window, window_exists
-from .capture import take_screenshot, save_screenshot
+from .app_state import wait_for_window
+from .capture import take_screenshot
 from .config import settings
 from .data_source import fetch_posts
 from .grounding import locate_icon
@@ -117,44 +117,24 @@ def node_type_and_save(state: State) -> State:
     post = state["posts"][state["current_index"]]
     log.info("Typing content for post %d", post.id)
 
-    # Type post content
+    # Type the post content into Notepad's text area
     type_text(post.format_content())
     time.sleep(0.3)
 
-    # Open Save As dialog
-    hotkey("ctrl", "shift", "s")
+    # Ctrl+S — on a new unsaved file this opens the Save As dialog
+    hotkey("ctrl", "s")
     time.sleep(1.0)
 
-    # Handle Save As dialog via grounding
-    img = take_screenshot()
-    resolve_popups("Save As dialog is open with a filename input field")
-
-    # Ground the filename field and type the filename
-    filename_result = locate_icon(img, "filename text input field in Save As dialog")
-    if filename_result:
-        click(filename_result.x, filename_result.y)
-        hotkey("ctrl", "a")   # clear existing text
-        time.sleep(0.1)
-        type_text(post.filename())
-    else:
-        # Fallback: just type the filename (focus is usually on filename field)
-        log.warning("Could not locate filename field — typing directly")
-        hotkey("ctrl", "a")
-        type_text(post.filename())
-
-    time.sleep(0.3)
-
-    # Ground and click the Save button
-    img = take_screenshot()
-    save_btn = locate_icon(img, "Save button in Save As dialog")
-    if save_btn:
-        click(save_btn.x, save_btn.y)
-    else:
-        press("enter")   # fallback: Enter confirms save
-
+    # The Save As dialog opens with the filename field already focused.
+    # Type the full save path directly — no need to ground the filename field.
+    save_path = str(DESKTOP_DIR / post.filename())
+    hotkey("ctrl", "a")   # clear any default filename
+    type_text(save_path)
+    time.sleep(0.2)
+    press("enter")         # confirm save
     time.sleep(0.5)
 
-    # Handle any "overwrite?" dialog
+    # Handle any "overwrite?" confirmation dialog
     resolve_popups("File has been saved, Save As dialog is closed")
 
     log.info("Post %d saved as %s", post.id, post.filename())

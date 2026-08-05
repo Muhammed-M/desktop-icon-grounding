@@ -132,14 +132,4 @@ class Post(BaseModel):
         return f"post_{self.id}.txt"
 
 
-# ── Orchestrator State ──────────────────────────────────────────────────────────
 
-class AgentState(BaseModel):
-    """LangGraph state passed between nodes in the automation loop."""
-    posts: list[Post] = Field(default_factory=list)
-    current_post_index: int = 0
-    grounding_result: GroundingResult | None = None
-    notepad_open: bool = False
-    current_stage: str = "start"
-    errors: list[str] = Field(default_factory=list)
-    completed_posts: list[int] = Field(default_factory=list)

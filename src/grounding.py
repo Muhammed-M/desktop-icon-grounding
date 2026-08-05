@@ -16,7 +16,6 @@ import json
 import logging
 import math
 import re
-from pathlib import Path
 
 import google.generativeai as genai
 from PIL import Image, ImageDraw
