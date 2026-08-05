@@ -1,0 +1,59 @@
+"""
+actions.py — mouse and keyboard control wrappers.
+
+All pyautogui calls go through here. Keeps other modules clean.
+Clipboard method is the default for text to handle special characters.
+"""
+from __future__ import annotations
+
+import time
+
+import pyautogui
+import pyperclip
+
+from .config import settings
+
+# Global pyautogui pause between actions
+pyautogui.PAUSE = settings.action_pause
+pyautogui.FAILSAFE = True   # Move mouse to top-left corner to abort
+
+
+def double_click(x: int, y: int) -> None:
+    pyautogui.doubleClick(x, y)
+
+
+def click(x: int, y: int) -> None:
+    pyautogui.click(x, y)
+
+
+def right_click(x: int, y: int) -> None:
+    pyautogui.rightClick(x, y)
+
+
+def hotkey(*keys: str) -> None:
+    """Send a keyboard shortcut, e.g. hotkey('ctrl', 's')."""
+    pyautogui.hotkey(*keys)
+
+
+def press(key: str) -> None:
+    pyautogui.press(key)
+
+
+def type_text(text: str) -> None:
+    """
+    Type text into the focused field.
+
+    Uses clipboard paste (pyperclip + Ctrl+V) by default — handles unicode,
+    newlines, apostrophes, and special characters that pyautogui.write() mangles.
+    Falls back to keystrokes if TYPE_METHOD is set to 'keystrokes'.
+    """
+    if settings.type_method == "clipboard":
+        pyperclip.copy(text)
+        time.sleep(0.1)
+        hotkey("ctrl", "v")
+    else:
+        pyautogui.write(text, interval=0.02)
+
+
+def move_to(x: int, y: int) -> None:
+    pyautogui.moveTo(x, y, duration=0.2)
