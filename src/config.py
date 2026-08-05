@@ -26,8 +26,8 @@ class Settings(BaseSettings):
     gemini_api_key: str
 
     # Free-tier model selection (Overridden by PLANNER_MODEL & VALIDATOR_MODEL in .env)
-    planner_model: str = "gemini-2.5-flash-lite-preview-06-17"
-    validator_model: str = "gemini-2.0-flash-lite"
+    planner_model: str = "gemini-3.5-flash-lite"
+    validator_model: str = "gemini-3.1-flash-lite"
 
     # ── Grounding Parameters (Overridden by .env) ───────────────────────────────
     crop_size: int = 640
