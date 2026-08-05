@@ -106,8 +106,8 @@ Divides the screen into 4 quadrants and queries the Grounder on each. First vali
 
 | Role | Model | Reason |
 |---|---|---|
-| **Planner + Grounder** | `gemini-2.5-flash-lite` | Native `box_2d` output training, free-tier access, fast inference |
-| **Validator** | `gemini-2.0-flash-lite` | Cheaper model sufficient for binary classification; splits token rate limits across 2 free-tier quotas |
+| **Planner + Grounder** | `gemini-3.5-flash-lite` | Multimodal reasoning and GUI element localization |
+| **Validator** | `gemini-3.1-flash-lite` | Separate model for independent result validation |
 
 **Why not local OS-Atlas-7B:**  
 Hosting a 7B parameter model requires 8GB VRAM, CUDA setup, and a local inference server. For a 3-hour deliverable, the operational overhead is prohibitive. Gemini's API delivers equivalent grounding quality with a single `pip install`.

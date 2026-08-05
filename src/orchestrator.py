@@ -23,7 +23,7 @@ from .actions import double_click, hotkey, press, type_text, click
 from .annotate import save_annotation
 from .app_state import wait_for_window
 from .capture import take_screenshot
-from .config import settings
+from .config import EVIDENCE_DIR, LOGS_DIR
 from .data_source import fetch_posts
 from .grounding import locate_icon
 from .popup_handler import resolve_popups
@@ -76,7 +76,7 @@ def node_ground_icon(state: State) -> State:
     log.info("Icon found at (%d, %d) via %s", result.x, result.y, result.stage)
 
     # Save annotated evidence screenshot
-    evidence_path = settings.evidence_dir / f"post_{post.id}_icon_detected.png"
+    evidence_path = EVIDENCE_DIR / f"post_{post.id}_icon_detected.png"
     save_annotation(img, result, evidence_path, label=f"Post {post.id} — {result.stage}")
 
     return {**state, "grounding_result": result}
@@ -215,8 +215,8 @@ def build_graph() -> StateGraph:
 
 def main() -> None:
     DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
-    settings.evidence_dir.mkdir(parents=True, exist_ok=True)
-    settings.logs_dir.mkdir(parents=True, exist_ok=True)
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
     log.info("Starting desktop automation — %s", datetime.now().isoformat())
 
@@ -237,7 +237,7 @@ def main() -> None:
         log.warning("Errors encountered:\n%s", "\n".join(final_state["errors"]))
 
     # Save run summary
-    summary_path = settings.logs_dir / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    summary_path = LOGS_DIR / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     summary_path.write_text(json.dumps({
         "completed": final_state["completed"],
         "errors": final_state["errors"],

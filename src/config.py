@@ -1,46 +1,41 @@
-"""
-config.py — centralised settings loaded directly from .env
+"""Central configuration loaded from the project-level .env file."""
 
-Every variable in this class is strictly required and populated directly
-from the corresponding key in the `.env` file.
-"""
+import os
 from pathlib import Path
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Path to the .env file at the project root
+from dotenv import load_dotenv
+
 BASE_DIR = Path(__file__).resolve().parent.parent
-ENV_FILE = BASE_DIR / ".env"
+load_dotenv(dotenv_path=BASE_DIR / ".env")
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=ENV_FILE,
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
-
-    # ── Gemini API ──────────────────────────────────────────────────────────────
-    gemini_api_key: str
-
-    # ── Models (Loaded directly from PLANNER_MODEL & VALIDATOR_MODEL in .env) ──
-    planner_model: str
-    validator_model: str
-
-    # ── Grounding Parameters (Loaded directly from .env) ───────────────────────
-    crop_size: int
-    dilation_px: int
-    max_depth: int
-    nms_iou_threshold: float
-
-    # ── Action & Window Controls (Loaded directly from .env) ───────────────────
-    type_method: str
-    action_pause: float
-    window_timeout: int
-
-    # ── Output Paths (Loaded directly from .env) ───────────────────────────────
-    evidence_dir: Path
-    logs_dir: Path
+def _get_required_env(name: str) -> str:
+    """Return a required environment variable with a clear error if missing."""
+    value = os.getenv(name)
+    if not value:
+        raise ValueError(
+            f"Missing required environment variable '{name}'. "
+            "Please check your .env file."
+        )
+    return value
 
 
-# Singleton instance — dynamically reads .env on import
-settings = Settings()
+# Gemini
+GEMINI_API_KEY = _get_required_env("GEMINI_API_KEY")
+PLANNER_MODEL = os.getenv("PLANNER_MODEL", "gemini-3.5-flash-lite")
+VALIDATOR_MODEL = os.getenv("VALIDATOR_MODEL", "gemini-3.1-flash-lite")
+
+# Grounding
+CROP_SIZE = int(os.getenv("CROP_SIZE", "640"))
+DILATION_PX = int(os.getenv("DILATION_PX", "20"))
+MAX_DEPTH = int(os.getenv("MAX_DEPTH", "3"))
+NMS_IOU_THRESHOLD = float(os.getenv("NMS_IOU_THRESHOLD", "0.5"))
+
+# Desktop actions
+TYPE_METHOD = os.getenv("TYPE_METHOD", "clipboard").lower()
+ACTION_PAUSE = float(os.getenv("ACTION_PAUSE", "0.3"))
+WINDOW_TIMEOUT = int(os.getenv("WINDOW_TIMEOUT", "10"))
+
+# Output paths. Relative paths are resolved from the project root.
+EVIDENCE_DIR = BASE_DIR / os.getenv("EVIDENCE_DIR", "evidence")
+LOGS_DIR = BASE_DIR / os.getenv("LOGS_DIR", "logs")

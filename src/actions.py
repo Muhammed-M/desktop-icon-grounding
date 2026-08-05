@@ -11,10 +11,10 @@ import time
 import pyautogui
 import pyperclip
 
-from .config import settings
+from .config import ACTION_PAUSE, TYPE_METHOD
 
 # Global pyautogui pause between actions
-pyautogui.PAUSE = settings.action_pause
+pyautogui.PAUSE = ACTION_PAUSE
 pyautogui.FAILSAFE = True   # Move mouse to top-left corner to abort
 
 
@@ -47,7 +47,7 @@ def type_text(text: str) -> None:
     newlines, apostrophes, and special characters that pyautogui.write() mangles.
     Falls back to keystrokes if TYPE_METHOD is set to 'keystrokes'.
     """
-    if settings.type_method == "clipboard":
+    if TYPE_METHOD == "clipboard":
         pyperclip.copy(text)
         time.sleep(0.1)
         hotkey("ctrl", "v")

@@ -11,29 +11,17 @@ This approach is fully general — we don't need to know what the dialog looks l
 """
 from __future__ import annotations
 
-import io
 import json
 import logging
 import re
 import time
 
-import google.generativeai as genai
-
 from .capture import take_screenshot
-from .config import settings
 from .grounding import locate_icon
 from .actions import click
+from .llm import invoke_with_image, planner_llm
 
 log = logging.getLogger(__name__)
-
-_model = genai.GenerativeModel(settings.planner_model)
-
-
-def _pil_to_bytes(img) -> bytes:
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
 
 def resolve_popups(expected_state_description: str, max_retries: int = 2) -> bool:
     """
@@ -62,10 +50,8 @@ def resolve_popups(expected_state_description: str, max_retries: int = 2) -> boo
         )
 
         try:
-            response = _model.generate_content(
-                [prompt, {"mime_type": "image/png", "data": _pil_to_bytes(img)}]
-            )
-            raw = re.sub(r"```(?:json)?|```", "", response.text.strip()).strip()
+            raw = invoke_with_image(planner_llm, prompt, img).strip()
+            raw = re.sub(r"```(?:json)?|```", "", raw).strip()
             data = json.loads(raw)
         except Exception as e:
             log.warning("popup_handler parse error: %s", e)

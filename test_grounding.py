@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from src.capture import take_screenshot
 from src.grounding import locate_icon
 from src.annotate import save_annotation
-from src.config import settings
+from src.config import EVIDENCE_DIR
 
 logging.basicConfig(
     level=logging.INFO,
@@ -66,9 +66,9 @@ def main() -> None:
     log.info("  Depth       : %d", result.depth)
 
     # Save annotated screenshot
-    settings.evidence_dir.mkdir(parents=True, exist_ok=True)
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%H%M%S")
-    out_path = settings.evidence_dir / f"test_{timestamp}.png"
+    out_path = EVIDENCE_DIR / f"test_{timestamp}.png"
     save_annotation(img, result, out_path, label=instruction)
     log.info("Annotated screenshot saved: %s", out_path)
 

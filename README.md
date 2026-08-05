@@ -49,7 +49,7 @@ Prints detected coordinates and saves an annotated screenshot to `evidence/`.
 ### Run the full automation
 ```bash
 # Fetches 10 posts, launches Notepad, types each post, saves to Desktop/tjm-project/
-uv run automate
+uv run python main.py
 ```
 
 ---
@@ -59,7 +59,8 @@ uv run automate
 ```
 desktop-icon-grounding/
 ├── src/
-│   ├── config.py          # Settings from .env (pydantic-settings)
+│   ├── config.py          # Settings loaded from .env
+│   ├── llm.py             # Shared LangChain Gemini models and image calls
 │   ├── schemas.py         # All Pydantic data models (single source of truth)
 │   ├── capture.py         # Screenshot capture
 │   ├── grounding.py       # Core grounding pipeline (3 stages, 3 Gemini roles)
@@ -84,8 +85,8 @@ All settings live in `.env` (see `.env.example`):
 | Key | Default | Description |
 |---|---|---|
 | `GEMINI_API_KEY` | — | Required |
-| `PLANNER_MODEL` | `gemini-2.5-flash-lite-preview-06-17` | Grounder + Planner |
-| `VALIDATOR_MODEL` | `gemini-2.0-flash-lite` | Validator |
+| `PLANNER_MODEL` | `gemini-3.5-flash-lite` | Grounder + Planner |
+| `VALIDATOR_MODEL` | `gemini-3.1-flash-lite` | Validator |
 | `CROP_SIZE` | `640` | Crop size for ReGround (px) |
 | `DILATION_PX` | `20` | Box padding before cropping |
 | `MAX_DEPTH` | `3` | ScreenSeekeR recursion limit |

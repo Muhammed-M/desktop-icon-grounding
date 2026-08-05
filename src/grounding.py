@@ -11,33 +11,20 @@ Orchestration:
 """
 from __future__ import annotations
 
-import io
 import json
 import logging
 import math
 import re
 
-import google.generativeai as genai
 from PIL import Image, ImageDraw
 
-from .config import settings
+from .config import CROP_SIZE, DILATION_PX, MAX_DEPTH, NMS_IOU_THRESHOLD
+from .llm import invoke_with_image, planner_llm, validator_llm
 from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate, ValidationResult
 
 log = logging.getLogger(__name__)
 
-# ── Gemini client setup ─────────────────────────────────────────────────────────
-genai.configure(api_key=settings.gemini_api_key)
-
-_planner_model = genai.GenerativeModel(settings.planner_model)
-_validator_model = genai.GenerativeModel(settings.validator_model)
-
-
 # ── Helpers ─────────────────────────────────────────────────────────────────────
-
-def _pil_to_bytes(img: Image.Image) -> bytes:
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
 
 
 def _crop(img: Image.Image, box: PixelBox) -> Image.Image:
@@ -98,10 +85,7 @@ def ground_region(img: Image.Image, instruction: str) -> PixelBox | None:
 
     img_w, img_h = img.size
     try:
-        response = _planner_model.generate_content(
-            [prompt, {"mime_type": "image/png", "data": _pil_to_bytes(img)}]
-        )
-        raw = response.text.strip()
+        raw = invoke_with_image(planner_llm, prompt, img).strip()
 
         # Strip markdown fences if present
         raw = re.sub(r"```(?:json)?|```", "", raw).strip()
@@ -141,10 +125,8 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
 
     img_w, img_h = img.size
     try:
-        response = _planner_model.generate_content(
-            [prompt, {"mime_type": "image/png", "data": _pil_to_bytes(img)}]
-        )
-        raw = re.sub(r"```(?:json)?|```", "", response.text.strip()).strip()
+        raw = invoke_with_image(planner_llm, prompt, img).strip()
+        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
         data = json.loads(raw)
 
         candidates: list[PlannerCandidate] = []
@@ -187,10 +169,8 @@ def validate(img: Image.Image, box: PixelBox, instruction: str) -> ValidationRes
     )
 
     try:
-        response = _validator_model.generate_content(
-            [prompt, {"mime_type": "image/png", "data": _pil_to_bytes(annotated)}]
-        )
-        raw = re.sub(r"```(?:json)?|```", "", response.text.strip()).strip()
+        raw = invoke_with_image(validator_llm, prompt, annotated).strip()
+        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
         data = json.loads(raw)
         return ValidationResult(result=data["result"])
     except Exception as e:
@@ -252,7 +232,7 @@ def _stage1_reground(img: Image.Image, instruction: str) -> GroundingResult | No
         return None
 
     cx, cy = rough_box.center()
-    crop_box = _center_crop_box(cx, cy, settings.crop_size, img_w, img_h)
+    crop_box = _center_crop_box(cx, cy, CROP_SIZE, img_w, img_h)
     crop_img = _crop(img, crop_box)
 
     precise_box = ground_region(crop_img, instruction)
@@ -284,7 +264,7 @@ def _stage2_screenSeeker(img: Image.Image, instruction: str,
     """
     img_w, img_h = img.size
 
-    if depth >= settings.max_depth:
+    if depth >= MAX_DEPTH:
         log.info("[Stage 2] Max depth reached, attempting direct ground")
         box = ground_region(img, instruction)
         if box is None:
@@ -305,20 +285,20 @@ def _stage2_screenSeeker(img: Image.Image, instruction: str,
     # Use ground_region boxes as "votes" to score candidates
     votes: list[PixelBox] = []
     for cand in candidates:
-        vote_box = ground_region(_crop(img, cand.box.dilate(settings.dilation_px, img_w, img_h)), instruction)
+        vote_box = ground_region(_crop(img, cand.box.dilate(DILATION_PX, img_w, img_h)), instruction)
         if vote_box is not None:
             # Remap vote back to img space
-            dilated = cand.box.dilate(settings.dilation_px, img_w, img_h)
+            dilated = cand.box.dilate(DILATION_PX, img_w, img_h)
             votes.append(_remap_to_global(vote_box, dilated))
 
     candidates = _score_candidates(candidates, votes)
-    candidates = _nms(candidates, settings.nms_iou_threshold)
+    candidates = _nms(candidates, NMS_IOU_THRESHOLD)
 
     for cand in candidates:
         if cand.score == 0.0:
             continue
 
-        patch = cand.box.dilate(settings.dilation_px, img_w, img_h)
+        patch = cand.box.dilate(DILATION_PX, img_w, img_h)
         patch_img = _crop(img, patch)
 
         # Map this patch's origin back to the global screen

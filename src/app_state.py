@@ -9,7 +9,7 @@ import logging
 
 import pygetwindow as gw
 
-from .config import settings
+from .config import WINDOW_TIMEOUT
 
 log = logging.getLogger(__name__)
 
@@ -20,7 +20,7 @@ def wait_for_window(title_substring: str, timeout: int | None = None) -> bool:
 
     Returns True if found, False if timeout is reached.
     """
-    timeout = timeout or settings.window_timeout
+    timeout = timeout or WINDOW_TIMEOUT
     deadline = time.time() + timeout
     while time.time() < deadline:
         windows = gw.getWindowsWithTitle(title_substring)
