@@ -35,7 +35,7 @@ The solution is not a better model — it is a smarter **zoom strategy**.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│                     LangGraph Orchestrator                       │
+│                     Sequential Orchestrator                      │
 │  fetch_posts → [for each post]:                                  │
 │    screenshot → ground_icon → launch → type_save → close → next  │
 └────────────────────┬─────────────────────────────────────────────┘
@@ -50,7 +50,7 @@ The solution is not a better model — it is a smarter **zoom strategy**.
           └───────────┬──────────┘
                       │ fail
           ┌───────────▼──────────┐
-          │ Stage 2: ScreenSeekR │  Recursive planner-guided search
+          │ Stage 2: ScreenSeekR │  Bounded planner-guided search
           └───────────┬──────────┘
                       │ fail
           ┌───────────▼──────────┐
@@ -79,7 +79,7 @@ global_y = crop_top  + (relative_y / crop_height)
 ```
 _(All coordinates normalised to 0–1000 in Gemini's `box_2d` format)_
 
-### Stage 2: ScreenSeekeR (Recursive Fallback)
+### Stage 2: ScreenSeekeR (Bounded Fallback)
 
 Triggered when Stage 1's validation fails. Based directly on the ScreenSpot-Pro paper (Li et al., 2025):
 
@@ -93,8 +93,8 @@ Triggered when Stage 1's validation fails. Based directly on the ScreenSpot-Pro 
    where `x'` and `y'` are vote-centre coordinates normalised inside the candidate box.
 
 3. **NMS:** Overlapping candidates above 50% IoU are pruned
-4. **Recursive crop:** Top-scored patch is cropped and the process recurses (max depth = 3)
-5. **Validator** confirms each leaf result before returning
+4. **Bounded search:** Ground at most the top three candidate crops to avoid runaway API latency
+5. **Validator** checks ranked results and returns the first confirmed target
 
 ### Stage 3: Grid Sweep (Last Resort)
 

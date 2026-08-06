@@ -15,14 +15,16 @@ import json
 import logging
 import math
 import re
+import time
 
 from PIL import Image, ImageDraw
 
-from .config import CROP_SIZE, DILATION_PX, MAX_DEPTH, NMS_IOU_THRESHOLD
+from .config import CROP_SIZE, DILATION_PX, NMS_IOU_THRESHOLD
 from .llm import invoke_with_image, planner_llm, validator_llm
 from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate, ValidationResult
 
 log = logging.getLogger(__name__)
+MAX_STAGE2_CANDIDATES = 3
 
 # ── Helpers ─────────────────────────────────────────────────────────────────────
 
@@ -65,7 +67,11 @@ def _center_crop_box(center_x: int, center_y: int,
 
 # ── Role 1: Grounder ────────────────────────────────────────────────────────────
 
-def ground_region(img: Image.Image, instruction: str) -> PixelBox | None:
+def ground_region(
+    img: Image.Image,
+    instruction: str,
+    role: str = "Grounder",
+) -> PixelBox | None:
     """
     Ask Gemini to locate `instruction` in `img`.
     Returns an absolute PixelBox on `img`, or None if not found.
@@ -85,7 +91,7 @@ def ground_region(img: Image.Image, instruction: str) -> PixelBox | None:
 
     img_w, img_h = img.size
     try:
-        raw = invoke_with_image(planner_llm, prompt, img).strip()
+        raw = invoke_with_image(planner_llm, prompt, img, role).strip()
 
         # Strip markdown fences if present
         raw = re.sub(r"```(?:json)?|```", "", raw).strip()
@@ -98,7 +104,7 @@ def ground_region(img: Image.Image, instruction: str) -> PixelBox | None:
         return bbox.to_pixel(img_w, img_h)
 
     except Exception as e:
-        log.warning("ground_region failed: %s", e)
+        log.warning("[GROUND] %s failed: %s", role, e)
         return None
 
 
@@ -125,7 +131,7 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
 
     img_w, img_h = img.size
     try:
-        raw = invoke_with_image(planner_llm, prompt, img).strip()
+        raw = invoke_with_image(planner_llm, prompt, img, "Stage 2 Planner").strip()
         raw = re.sub(r"```(?:json)?|```", "", raw).strip()
         data = json.loads(raw)
 
@@ -141,16 +147,22 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
             except Exception:
                 continue
 
+        log.info("[GROUND] Stage 2 Planner returned %d candidate(s)", len(candidates))
         return candidates
 
     except Exception as e:
-        log.warning("planner_infer failed: %s", e)
+        log.warning("[GROUND] Stage 2 Planner failed: %s", e)
         return []
 
 
 # ── Role 3: Validator ───────────────────────────────────────────────────────────
 
-def validate(img: Image.Image, box: PixelBox, instruction: str) -> ValidationResult:
+def validate(
+    img: Image.Image,
+    box: PixelBox,
+    instruction: str,
+    role: str = "Validator",
+) -> ValidationResult:
     """
     Ask Gemini: does the red-boxed element in `img` match `instruction`?
     Uses the cheaper validator model.
@@ -169,12 +181,12 @@ def validate(img: Image.Image, box: PixelBox, instruction: str) -> ValidationRes
     )
 
     try:
-        raw = invoke_with_image(validator_llm, prompt, annotated).strip()
+        raw = invoke_with_image(validator_llm, prompt, annotated, role).strip()
         raw = re.sub(r"```(?:json)?|```", "", raw).strip()
         data = json.loads(raw)
         return ValidationResult(result=data["result"])
     except Exception as e:
-        log.warning("validate failed: %s — defaulting to target_not_found", e)
+        log.warning("[GROUND] %s failed: %s", role, e)
         return ValidationResult(result="target_not_found")
 
 
@@ -224,90 +236,103 @@ def _stage1_reground(img: Image.Image, instruction: str) -> GroundingResult | No
     Returns GroundingResult on success, None on failure.
     """
     img_w, img_h = img.size
-    log.info("[Stage 1] ReGround starting")
+    started = time.perf_counter()
+    log.info("[GROUND] Stage 1/3 ReGround started")
 
-    rough_box = ground_region(img, instruction)
+    rough_box = ground_region(img, instruction, "Stage 1 Grounder (rough)")
     if rough_box is None:
-        log.info("[Stage 1] No rough box found")
+        log.info("[GROUND] Stage 1 failed: rough Grounder found no target")
         return None
+    log.info("[GROUND] Stage 1 rough box=%s", rough_box.model_dump())
 
     cx, cy = rough_box.center()
     crop_box = _center_crop_box(cx, cy, CROP_SIZE, img_w, img_h)
     crop_img = _crop(img, crop_box)
 
-    precise_box = ground_region(crop_img, instruction)
+    precise_box = ground_region(crop_img, instruction, "Stage 1 Grounder (crop)")
     if precise_box is None:
-        log.info("[Stage 1] Precise grounding failed on crop")
+        log.info("[GROUND] Stage 1 failed: crop Grounder found no target")
         return None
 
     global_box = _remap_to_global(precise_box, crop_box)
-    verdict = validate(img, global_box, instruction)
+    log.info("[GROUND] Stage 1 precise box=%s", global_box.model_dump())
+    verdict = validate(img, global_box, instruction, "Stage 1 Validator")
 
     if verdict.result == "is_target":
         gx, gy = global_box.center()
-        log.info("[Stage 1] ✓ Confirmed at (%d, %d)", gx, gy)
+        log.info(
+            "[GROUND] Stage 1 succeeded at (%d, %d) in %.1fs",
+            gx,
+            gy,
+            time.perf_counter() - started,
+        )
         return GroundingResult(x=gx, y=gy, box=global_box, stage="reground",
                                confidence=0.9, depth=0)
 
-    log.info("[Stage 1] Validation failed: %s", verdict.result)
+    log.info("[GROUND] Stage 1 failed: Validator returned %s", verdict.result)
     return None
 
 
-# ── Stage 2: ScreenSeekeR (recursive) ───────────────────────────────────────────
+# ── Stage 2: bounded ScreenSeekeR fallback ──────────────────────────────────────
 
-def _stage2_screenSeeker(img: Image.Image, instruction: str,
-                          depth: int = 0,
-                          crop_origin: PixelBox | None = None) -> GroundingResult | None:
-    """
-    Recursive planner-guided search.
-    `crop_origin` tracks the PixelBox on the ORIGINAL screen that `img` came from.
-    """
+def _stage2_screen_seeker(img: Image.Image, instruction: str) -> GroundingResult | None:
+    """Search a bounded set of planner-proposed regions using scoring and NMS."""
     img_w, img_h = img.size
+    started = time.perf_counter()
+    log.info("[GROUND] Stage 2/3 ScreenSeekeR started")
 
-    if depth >= MAX_DEPTH:
-        log.info("[Stage 2] Max depth reached, attempting direct ground")
-        box = ground_region(img, instruction)
-        if box is None:
-            return None
-        global_box = _remap_to_global(box, crop_origin) if crop_origin else box
-        verdict = validate(img, box, instruction)
-        if verdict.result == "is_target":
-            gx, gy = global_box.center()
-            return GroundingResult(x=gx, y=gy, box=global_box, stage="screenSeeker",
-                                   confidence=0.75, depth=depth)
-        return None
-
-    log.info("[Stage 2] depth=%d — asking planner", depth)
-    candidates = planner_infer(img, instruction)
+    candidates = planner_infer(img, instruction)[:MAX_STAGE2_CANDIDATES]
     if not candidates:
+        log.info("[GROUND] Stage 2 failed: Planner returned no candidates")
         return None
 
-    # Use ground_region boxes as "votes" to score candidates
-    votes: list[PixelBox] = []
-    for cand in candidates:
-        vote_box = ground_region(_crop(img, cand.box.dilate(DILATION_PX, img_w, img_h)), instruction)
+    grounded: list[tuple[PlannerCandidate, PixelBox]] = []
+    for index, candidate in enumerate(candidates, start=1):
+        patch = candidate.box.dilate(DILATION_PX, img_w, img_h)
+        log.info(
+            "[GROUND] Stage 2 candidate %d/%d: %s",
+            index,
+            len(candidates),
+            candidate.description,
+        )
+        vote_box = ground_region(
+            _crop(img, patch),
+            instruction,
+            f"Stage 2 Grounder ({index}/{len(candidates)})",
+        )
         if vote_box is not None:
-            # Remap vote back to img space
-            dilated = cand.box.dilate(DILATION_PX, img_w, img_h)
-            votes.append(_remap_to_global(vote_box, dilated))
+            grounded.append((candidate, _remap_to_global(vote_box, patch)))
 
-    candidates = _score_candidates(candidates, votes)
-    candidates = _nms(candidates, NMS_IOU_THRESHOLD)
+    if not grounded:
+        log.info("[GROUND] Stage 2 failed: Grounder found nothing in all candidates")
+        return None
 
-    for cand in candidates:
-        if cand.score == 0.0:
-            continue
+    votes = [box for _, box in grounded]
+    ranked = _nms(_score_candidates([candidate for candidate, _ in grounded], votes),
+                  NMS_IOU_THRESHOLD)
 
-        patch = cand.box.dilate(DILATION_PX, img_w, img_h)
-        patch_img = _crop(img, patch)
+    for index, candidate in enumerate(ranked, start=1):
+        box = next(box for source, box in grounded if source is candidate)
+        log.info("[GROUND] Stage 2 validating candidate %d | score=%.2f", index, candidate.score)
+        verdict = validate(img, box, instruction, f"Stage 2 Validator ({index}/{len(ranked)})")
+        if verdict.result == "is_target":
+            gx, gy = box.center()
+            log.info(
+                "[GROUND] Stage 2 succeeded at (%d, %d) in %.1fs",
+                gx,
+                gy,
+                time.perf_counter() - started,
+            )
+            return GroundingResult(
+                x=gx,
+                y=gy,
+                box=box,
+                stage="screenSeeker",
+                confidence=0.75,
+                depth=1,
+            )
 
-        # Map this patch's origin back to the global screen
-        global_patch_origin = _remap_to_global(patch, crop_origin) if crop_origin else patch
-
-        result = _stage2_screenSeeker(patch_img, instruction, depth + 1, global_patch_origin)
-        if result:
-            return result
-
+    log.info("[GROUND] Stage 2 failed: Validator rejected all candidates")
     return None
 
 
@@ -327,22 +352,30 @@ def _stage3_grid_sweep(img: Image.Image, instruction: str) -> GroundingResult | 
         PixelBox(x1=mx, y1=my, x2=img_w, y2=img_h),   # bottom-right
     ]
 
-    log.info("[Stage 3] Grid sweep across %d quadrants", len(quadrants))
+    started = time.perf_counter()
+    log.info("[GROUND] Stage 3/3 Grid Sweep started")
     for i, quad in enumerate(quadrants):
+        log.info("[GROUND] Stage 3 scanning quadrant %d/%d", i + 1, len(quadrants))
         quad_img = _crop(img, quad)
-        box = ground_region(quad_img, instruction)
+        box = ground_region(quad_img, instruction, f"Stage 3 Grounder ({i + 1}/4)")
         if box is None:
             continue
 
         global_box = _remap_to_global(box, quad)
-        verdict = validate(img, global_box, instruction)
+        verdict = validate(img, global_box, instruction, f"Stage 3 Validator ({i + 1}/4)")
 
         if verdict.result == "is_target":
             gx, gy = global_box.center()
-            log.info("[Stage 3] ✓ Found in quadrant %d at (%d, %d)", i, gx, gy)
+            log.info(
+                "[GROUND] Stage 3 succeeded at (%d, %d) in %.1fs",
+                gx,
+                gy,
+                time.perf_counter() - started,
+            )
             return GroundingResult(x=gx, y=gy, box=global_box, stage="grid_sweep",
                                    confidence=0.6, depth=0)
 
+    log.info("[GROUND] Stage 3 failed: target not confirmed")
     return None
 
 
@@ -354,24 +387,27 @@ def locate_icon(img: Image.Image, instruction: str) -> GroundingResult | None:
 
     Stages:
       1. ReGround   — fast single-pass crop + re-ground
-      2. ScreenSeekeR — recursive planner-guided search
+      2. ScreenSeekeR — bounded planner-guided candidate search
       3. Grid Sweep — brute-force quadrant scan
 
     Returns GroundingResult with absolute screen coordinates, or None if all fail.
     """
-    # Stage 1 — fast path
+    started = time.perf_counter()
+    log.info("[GROUND] Target: %s", instruction)
+
     result = _stage1_reground(img, instruction)
     if result:
         return result
 
-    log.info("Stage 1 failed → trying ScreenSeekeR")
+    log.info("[GROUND] Moving to Stage 2")
 
-    # Stage 2 — recursive
-    result = _stage2_screenSeeker(img, instruction, depth=0, crop_origin=None)
+    result = _stage2_screen_seeker(img, instruction)
     if result:
         return result
 
-    log.info("Stage 2 failed → trying Grid Sweep")
+    log.info("[GROUND] Moving to Stage 3")
 
-    # Stage 3 — last resort
-    return _stage3_grid_sweep(img, instruction)
+    result = _stage3_grid_sweep(img, instruction)
+    if result is None:
+        log.error("[GROUND] All stages failed in %.1fs", time.perf_counter() - started)
+    return result

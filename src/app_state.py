@@ -25,10 +25,21 @@ def wait_for_window(title_substring: str, timeout: int | None = None) -> bool:
     while time.time() < deadline:
         windows = gw.getWindowsWithTitle(title_substring)
         if windows:
-            log.info("Window '%s' detected", title_substring)
+            log.info("[WINDOW] '%s' detected", title_substring)
             return True
         time.sleep(0.3)
-    log.warning("Timed out waiting for window: '%s'", title_substring)
+    log.warning("[WINDOW] Timed out waiting for '%s'", title_substring)
+    return False
+
+
+def wait_for_window_to_close(title_substring: str, timeout: float = 2.0) -> bool:
+    """Poll until no window title contains `title_substring`."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not gw.getWindowsWithTitle(title_substring):
+            log.info("[WINDOW] '%s' closed", title_substring)
+            return True
+        time.sleep(0.2)
     return False
 
 

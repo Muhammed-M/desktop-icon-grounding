@@ -28,12 +28,11 @@ VALIDATOR_MODEL = os.getenv("VALIDATOR_MODEL", "gemini-3.1-flash-lite")
 # Grounding
 CROP_SIZE = int(os.getenv("CROP_SIZE", "640"))
 DILATION_PX = int(os.getenv("DILATION_PX", "20"))
-MAX_DEPTH = int(os.getenv("MAX_DEPTH", "3"))
 NMS_IOU_THRESHOLD = float(os.getenv("NMS_IOU_THRESHOLD", "0.5"))
 
 # Desktop actions
 TYPE_METHOD = os.getenv("TYPE_METHOD", "clipboard").lower()
-ACTION_PAUSE = float(os.getenv("ACTION_PAUSE", "0.3"))
+ACTION_PAUSE = float(os.getenv("ACTION_PAUSE", "0.1"))
 WINDOW_TIMEOUT = int(os.getenv("WINDOW_TIMEOUT", "10"))
 
 # Output paths. Relative paths are resolved from the project root.

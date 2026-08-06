@@ -50,29 +50,29 @@ def resolve_popups(expected_state_description: str, max_retries: int = 2) -> boo
         )
 
         try:
-            raw = invoke_with_image(planner_llm, prompt, img).strip()
+            raw = invoke_with_image(planner_llm, prompt, img, "Popup Checker").strip()
             raw = re.sub(r"```(?:json)?|```", "", raw).strip()
             data = json.loads(raw)
         except Exception as e:
-            log.warning("popup_handler parse error: %s", e)
+            log.warning("[POPUP] Check failed: %s", e)
             return False
 
         if data.get("state") == "ok":
-            log.info("Screen state OK: %s", expected_state_description)
+            log.info("[POPUP] Screen state is ready")
             return True
 
         if attempt >= max_retries:
-            log.error("Could not resolve popup after %d attempts", max_retries)
+            log.error("[POPUP] Could not resolve popup after %d attempts", max_retries)
             return False
 
         dismiss_label = data.get("dismiss_button", "OK")
-        log.info("Popup detected — attempting to dismiss '%s'", dismiss_label)
+        log.info("[POPUP] Trying to dismiss: %s", dismiss_label)
 
         result = locate_icon(img, f"button labelled '{dismiss_label}'")
         if result:
             click(result.x, result.y)
             time.sleep(0.5)
         else:
-            log.warning("Could not locate dismiss button '%s'", dismiss_label)
+            log.warning("[POPUP] Could not locate dismiss button: %s", dismiss_label)
 
     return False

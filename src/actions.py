@@ -35,6 +35,11 @@ def hotkey(*keys: str) -> None:
     pyautogui.hotkey(*keys)
 
 
+def show_desktop() -> None:
+    """Show the Windows desktop using Win+D."""
+    hotkey("win", "d")
+
+
 def press(key: str) -> None:
     pyautogui.press(key)
 
@@ -49,7 +54,7 @@ def type_text(text: str) -> None:
     """
     if TYPE_METHOD == "clipboard":
         pyperclip.copy(text)
-        time.sleep(0.1)
+        time.sleep(0.05)
         hotkey("ctrl", "v")
     else:
         pyautogui.write(text, interval=0.02)

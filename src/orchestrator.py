@@ -1,9 +1,9 @@
 """
-orchestrator.py — LangGraph automation loop.
+orchestrator.py — sequential desktop automation loop.
 
-State machine that:
+Workflow:
   1. Fetches 10 posts
-  2. For each post: screenshot → ground Notepad icon → launch → type → save → close
+  2. For each post: desktop → screenshot → ground icon → launch → type → save → close
   3. Handles errors per-iteration without crashing the full run
 
 Run: uv run python -m src.orchestrator
@@ -17,11 +17,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
-from langgraph.graph import END, StateGraph
-
-from .actions import double_click, hotkey, press, type_text, click
+from .actions import double_click, hotkey, press, show_desktop, type_text
 from .annotate import save_annotation
-from .app_state import wait_for_window
+from .app_state import wait_for_window, wait_for_window_to_close
 from .capture import take_screenshot
 from .config import EVIDENCE_DIR, LOGS_DIR
 from .data_source import fetch_posts
@@ -32,13 +30,43 @@ from .schemas import GroundingResult, Post
 # ── Logging setup ────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
+    datefmt="%H:%M:%S",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 NOTEPAD_ICON_INSTRUCTION = "Notepad desktop icon shortcut"
 DESKTOP_DIR = Path.home() / "Desktop" / "tjm-project"
 NOTEPAD_WINDOW_TITLE = "Notepad"
+
+
+def _file_version(path: Path) -> int | None:
+    """Return a value that changes when a file is created or overwritten."""
+    return path.stat().st_mtime_ns if path.exists() else None
+
+
+def _wait_for_file_saved(path: Path, previous_version: int | None, timeout: float = 2.0) -> bool:
+    """Poll until `path` is created or its modification time changes."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists() and _file_version(path) != previous_version:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _remove_unchanged_output(path: Path, expected_content: str) -> None:
+    """Remove a previous app-generated copy so Save As will not ask to overwrite."""
+    if not path.exists():
+        return
+    try:
+        if path.read_text(encoding="utf-8-sig") == expected_content:
+            path.unlink()
+            log.info("[SAVE] Removed unchanged previous output: %s", path.name)
+    except (OSError, UnicodeError):
+        log.warning("[SAVE] Could not inspect existing output; it will not be removed")
 
 
 # ── LangGraph State ──────────────────────────────────────────────────────────────
@@ -54,8 +82,9 @@ class State(TypedDict):
 # ── Node: fetch posts ────────────────────────────────────────────────────────────
 
 def node_fetch_posts(state: State) -> State:
-    log.info("=== Fetching posts ===")
+    log.info("[DATA] Loading the first 10 local posts")
     posts = fetch_posts(limit=10)
+    log.info("[DATA] Ready: %d posts", len(posts))
     return {**state, "posts": posts}
 
 
@@ -63,21 +92,33 @@ def node_fetch_posts(state: State) -> State:
 
 def node_ground_icon(state: State) -> State:
     post = state["posts"][state["current_index"]]
-    log.info("=== Post %d/%d: grounding icon ===", state["current_index"] + 1, len(state["posts"]))
+    post_number = state["current_index"] + 1
+    started = time.perf_counter()
+    log.info("[POST %d/%d] Capturing desktop screenshot", post_number, len(state["posts"]))
 
     img = take_screenshot()
+    log.info("[POST %d/%d] Screenshot captured: %dx%d", post_number, len(state["posts"]), *img.size)
     result = locate_icon(img, NOTEPAD_ICON_INSTRUCTION)
 
     if result is None:
         error = f"Post {post.id}: Could not locate Notepad icon"
-        log.error(error)
+        log.error("[GROUND] %s", error)
         return {**state, "grounding_result": None, "errors": state["errors"] + [error]}
 
-    log.info("Icon found at (%d, %d) via %s", result.x, result.y, result.stage)
+    log.info(
+        "[POST %d/%d] Icon found at (%d, %d) via %s in %.1fs",
+        post_number,
+        len(state["posts"]),
+        result.x,
+        result.y,
+        result.stage,
+        time.perf_counter() - started,
+    )
 
     # Save annotated evidence screenshot
     evidence_path = EVIDENCE_DIR / f"post_{post.id}_icon_detected.png"
     save_annotation(img, result, evidence_path, label=f"Post {post.id} — {result.stage}")
+    log.info("[POST %d/%d] Evidence saved: %s", post_number, len(state["posts"]), evidence_path)
 
     return {**state, "grounding_result": result}
 
@@ -91,23 +132,23 @@ def node_launch_notepad(state: State) -> State:
     if result is None:
         return state  # Will be routed to skip node
 
-    log.info("Double-clicking Notepad icon at (%d, %d)", result.x, result.y)
+    started = time.perf_counter()
+    log.info("[APP] Opening Notepad at (%d, %d)", result.x, result.y)
     double_click(result.x, result.y)
 
     launched = wait_for_window(NOTEPAD_WINDOW_TITLE)
     if not launched:
         # Retry once
-        log.warning("Notepad didn't open — retrying double-click")
+        log.warning("[APP] Notepad did not open; retrying once")
         double_click(result.x, result.y)
         launched = wait_for_window(NOTEPAD_WINDOW_TITLE)
 
     if not launched:
         error = f"Post {post.id}: Notepad failed to launch"
-        log.error(error)
+        log.error("[APP] %s", error)
         return {**state, "errors": state["errors"] + [error], "grounding_result": None}
 
-    time.sleep(0.5)
-    resolve_popups("Notepad is open and ready for text input")
+    log.info("[APP] Notepad ready in %.1fs", time.perf_counter() - started)
     return state
 
 
@@ -115,29 +156,38 @@ def node_launch_notepad(state: State) -> State:
 
 def node_type_and_save(state: State) -> State:
     post = state["posts"][state["current_index"]]
-    log.info("Typing content for post %d", post.id)
+    content = post.format_content()
+    save_path = DESKTOP_DIR / post.filename()
+    _remove_unchanged_output(save_path, content)
+    previous_version = _file_version(save_path)
+    started = time.perf_counter()
 
-    # Type the post content into Notepad's text area
-    type_text(post.format_content())
-    time.sleep(0.3)
+    log.info("[SAVE] Post %d: pasting %d characters", post.id, len(content))
+    paste_started = time.perf_counter()
+    type_text(content)
+    log.info("[SAVE] Post %d: paste finished in %.1fs", post.id, time.perf_counter() - paste_started)
 
-    # Ctrl+S — on a new unsaved file this opens the Save As dialog
+    log.info("[SAVE] Post %d: opening Save As", post.id)
     hotkey("ctrl", "s")
-    time.sleep(1.0)
-
-    # The Save As dialog opens with the filename field already focused.
-    # Type the full save path directly — no need to ground the filename field.
-    save_path = str(DESKTOP_DIR / post.filename())
-    hotkey("ctrl", "a")   # clear any default filename
-    type_text(save_path)
-    time.sleep(0.2)
-    press("enter")         # confirm save
     time.sleep(0.5)
 
-    # Handle any "overwrite?" confirmation dialog
-    resolve_popups("File has been saved, Save As dialog is closed")
+    log.info("[SAVE] Post %d: entering path %s", post.id, save_path)
+    hotkey("ctrl", "a")
+    type_text(str(save_path))
+    press("enter")
 
-    log.info("Post %d saved as %s", post.id, post.filename())
+    saved = _wait_for_file_saved(save_path, previous_version)
+    if not saved:
+        log.warning("[SAVE] Post %d: file not confirmed; checking for a popup", post.id)
+        resolve_popups("The file is saved and no Save As or overwrite dialog is open")
+        saved = _wait_for_file_saved(save_path, previous_version)
+
+    if not saved:
+        error = f"Post {post.id}: Could not confirm saved file {save_path}"
+        log.error("[SAVE] %s", error)
+        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
+
+    log.info("[SAVE] Post %d saved in %.1fs: %s", post.id, time.perf_counter() - started, save_path)
     return state
 
 
@@ -145,10 +195,23 @@ def node_type_and_save(state: State) -> State:
 
 def node_close_notepad(state: State) -> State:
     post = state["posts"][state["current_index"]]
-    log.info("Closing Notepad for post %d", post.id)
+    log.info("[APP] Closing Notepad for post %d", post.id)
     hotkey("alt", "f4")
-    time.sleep(0.5)
-    resolve_popups("Desktop is visible with no Notepad window open")
+
+    closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE)
+    if not closed:
+        log.warning("[APP] Notepad still open; checking for a blocking popup")
+        resolve_popups("Notepad is closed and no save confirmation dialog is visible")
+        closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE)
+
+    if not closed:
+        error = f"Post {post.id}: Notepad did not close"
+        log.error("[APP] %s", error)
+        state = {**state, "errors": state["errors"] + [error], "grounding_result": None}
+
+    log.info("[DESKTOP] Pressing Win+D before the next post")
+    show_desktop()
+    time.sleep(0.3)
     return state
 
 
@@ -157,7 +220,7 @@ def node_close_notepad(state: State) -> State:
 def node_advance(state: State) -> State:
     post = state["posts"][state["current_index"]]
     completed = state["completed"] + [post.id]
-    log.info("✓ Post %d complete. Progress: %d/%d", post.id, len(completed), len(state["posts"]))
+    log.info("[POST] Completed post %d | progress=%d/%d", post.id, len(completed), len(state["posts"]))
     return {**state, "completed": completed, "current_index": state["current_index"] + 1}
 
 
@@ -165,50 +228,8 @@ def node_advance(state: State) -> State:
 
 def node_skip(state: State) -> State:
     post = state["posts"][state["current_index"]]
-    log.warning("⚠ Skipping post %d due to errors", post.id)
+    log.warning("[POST] Skipping post %d because an operation failed", post.id)
     return {**state, "current_index": state["current_index"] + 1}
-
-
-# ── Routing ──────────────────────────────────────────────────────────────────────
-
-def route_after_ground(state: State) -> str:
-    return "launch" if state["grounding_result"] else "skip"
-
-
-def route_after_launch(state: State) -> str:
-    return "type_save" if state["grounding_result"] else "skip"
-
-
-def route_loop(state: State) -> str:
-    """Continue loop or end."""
-    if state["current_index"] >= len(state["posts"]):
-        return END
-    return "ground_icon"
-
-
-# ── Build Graph ──────────────────────────────────────────────────────────────────
-
-def build_graph() -> StateGraph:
-    g = StateGraph(State)
-
-    g.add_node("fetch_posts", node_fetch_posts)
-    g.add_node("ground_icon", node_ground_icon)
-    g.add_node("launch", node_launch_notepad)
-    g.add_node("type_save", node_type_and_save)
-    g.add_node("close", node_close_notepad)
-    g.add_node("advance", node_advance)
-    g.add_node("skip", node_skip)
-
-    g.set_entry_point("fetch_posts")
-    g.add_edge("fetch_posts", "ground_icon")
-    g.add_conditional_edges("ground_icon", route_after_ground, {"launch": "launch", "skip": "skip"})
-    g.add_conditional_edges("launch", route_after_launch, {"type_save": "type_save", "skip": "skip"})
-    g.add_edge("type_save", "close")
-    g.add_edge("close", "advance")
-    g.add_conditional_edges("advance", route_loop, {"ground_icon": "ground_icon", END: END})
-    g.add_conditional_edges("skip", route_loop, {"ground_icon": "ground_icon", END: END})
-
-    return g.compile()
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────────
@@ -218,31 +239,48 @@ def main() -> None:
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
-    log.info("Starting desktop automation — %s", datetime.now().isoformat())
+    run_started = time.perf_counter()
+    log.info("[RUN] Full automation started: 10 posts will be created")
+    log.info("[DESKTOP] Pressing Win+D before the first screenshot")
+    show_desktop()
+    time.sleep(0.3)
 
-    graph = build_graph()
-    initial_state: State = {
+    state: State = {
         "posts": [],
         "current_index": 0,
         "grounding_result": None,
         "errors": [],
         "completed": [],
     }
+    state = node_fetch_posts(state)
 
-    final_state = graph.invoke(initial_state)
+    while state["current_index"] < len(state["posts"]):
+        state = node_ground_icon(state)
+        if state["grounding_result"] is None:
+            state = node_skip(state)
+            continue
 
-    log.info("=== Run complete ===")
-    log.info("Completed posts: %s", final_state["completed"])
-    if final_state["errors"]:
-        log.warning("Errors encountered:\n%s", "\n".join(final_state["errors"]))
+        state = node_launch_notepad(state)
+        if state["grounding_result"] is None:
+            state = node_skip(state)
+            continue
+
+        state = node_type_and_save(state)
+        state = node_close_notepad(state)
+        state = node_advance(state) if state["grounding_result"] else node_skip(state)
+
+    log.info("[RUN] Finished in %.1fs", time.perf_counter() - run_started)
+    log.info("[RUN] Completed posts: %s", state["completed"])
+    if state["errors"]:
+        log.warning("[RUN] Errors:\n%s", "\n".join(state["errors"]))
 
     # Save run summary
     summary_path = LOGS_DIR / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     summary_path.write_text(json.dumps({
-        "completed": final_state["completed"],
-        "errors": final_state["errors"],
+        "completed": state["completed"],
+        "errors": state["errors"],
     }, indent=2))
-    log.info("Summary saved to %s", summary_path)
+    log.info("[RUN] Summary saved: %s", summary_path)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ The system uses Gemini in three roles to implement the paper's two-stage groundi
 | Stage | Method | Description |
 |---|---|---|
 | 1 | **ReGround** | Fast: rough ground → crop → precise ground → validate |
-| 2 | **ScreenSeekeR** | Recursive: planner-guided candidate scoring + NMS |
+| 2 | **ScreenSeekeR** | Bounded fallback: planner + up to 3 scored candidates + NMS |
 | 3 | **Grid Sweep** | Last resort: brute-force quadrant scan |
 
 ---
@@ -67,9 +67,9 @@ desktop-icon-grounding/
 │   ├── actions.py         # Mouse/keyboard wrappers
 │   ├── app_state.py       # Window polling
 │   ├── popup_handler.py   # Generic dialog resolver
-│   ├── data_source.py     # JSONPlaceholder API client
+│   ├── data_source.py     # Embedded post data loader
 │   ├── annotate.py        # Evidence screenshot annotation
-│   └── orchestrator.py    # LangGraph automation loop
+│   └── orchestrator.py    # Sequential 10-post automation loop
 ├── test_grounding.py      # Standalone icon detection test
 ├── design_doc.md          # Part 1: Design document
 ├── pyproject.toml
@@ -89,7 +89,6 @@ All settings live in `.env` (see `.env.example`):
 | `VALIDATOR_MODEL` | `gemini-3.1-flash-lite` | Validator |
 | `CROP_SIZE` | `640` | Crop size for ReGround (px) |
 | `DILATION_PX` | `20` | Box padding before cropping |
-| `MAX_DEPTH` | `3` | ScreenSeekeR recursion limit |
 | `TYPE_METHOD` | `clipboard` | Text injection method |
 
 ---

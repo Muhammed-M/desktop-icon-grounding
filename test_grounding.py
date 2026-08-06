@@ -31,8 +31,11 @@ from src.config import EVIDENCE_DIR
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
+    datefmt="%H:%M:%S",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("test_grounding")
 
 
@@ -43,40 +46,33 @@ def main() -> None:
         sys.exit(1)
 
     instruction = " ".join(sys.argv[1:])
-    log.info("Target instruction: '%s'", instruction)
-    log.info("Taking screenshot...")
+    log.info("[TEST] Grounding-only test; no posts will be created")
+    log.info("[TEST] Target: %s", instruction)
+    log.info("[TEST] Capturing screenshot")
 
     img = take_screenshot()
-    log.info("Screenshot captured (%dx%d px)", img.width, img.height)
-
-    log.info("Running grounding pipeline...")
+    log.info("[TEST] Screenshot captured: %dx%d", img.width, img.height)
     result = locate_icon(img, instruction)
 
     if result is None:
-        log.error("❌ Could not locate: '%s'", instruction)
-        log.error("All 3 stages failed. Check the screenshot and try rephrasing the instruction.")
+        log.error("[TEST] Target not found after all three stages")
         sys.exit(1)
 
-    log.info("✅ Found!")
-    log.info("  Coordinates : (%d, %d)", result.x, result.y)
-    log.info("  Bounding box: x1=%d y1=%d x2=%d y2=%d",
-             result.box.x1, result.box.y1, result.box.x2, result.box.y2)
-    log.info("  Stage       : %s", result.stage)
-    log.info("  Confidence  : %.2f", result.confidence)
-    log.info("  Depth       : %d", result.depth)
+    log.info(
+        "[TEST] Found at (%d, %d) | stage=%s | confidence=%.2f | box=%s",
+        result.x,
+        result.y,
+        result.stage,
+        result.confidence,
+        result.box.model_dump(),
+    )
 
     # Save annotated screenshot
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%H%M%S")
     out_path = EVIDENCE_DIR / f"test_{timestamp}.png"
     save_annotation(img, result, out_path, label=instruction)
-    log.info("Annotated screenshot saved: %s", out_path)
-
-    print(f"\n{'='*50}")
-    print(f"  RESULT: Click at ({result.x}, {result.y})")
-    print(f"  Stage : {result.stage}")
-    print(f"  Saved : {out_path}")
-    print(f"{'='*50}\n")
+    log.info("[TEST] Evidence saved: %s", out_path)
 
 
 if __name__ == "__main__":
