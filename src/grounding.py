@@ -1,10 +1,9 @@
 """
 grounding.py — the core visual grounding pipeline.
 
-Three Gemini-powered roles:
+Two Gemini-powered operations:
   1. planner_infer()   → spatial reasoning, returns candidate regions
   2. ground_region()   → returns a bounding box from a (possibly cropped) image
-  3. validate()        → confirms whether the detected element matches the instruction
 
 Orchestration:
   locate_icon()        → runs Stage 1 → Stage 2 → Stage 3 with automatic fallback
@@ -17,11 +16,11 @@ import math
 import re
 import time
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from .config import CROP_SIZE, DILATION_PX, NMS_IOU_THRESHOLD
-from .llm import invoke_with_image, planner_llm, validator_llm
-from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate, ValidationResult
+from .llm import invoke_with_image, planner_llm
+from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate
 
 log = logging.getLogger(__name__)
 MAX_STAGE2_CANDIDATES = 3
@@ -41,14 +40,6 @@ def _remap_to_global(relative_box: PixelBox, crop_box: PixelBox) -> PixelBox:
         x2=crop_box.x1 + relative_box.x2,
         y2=crop_box.y1 + relative_box.y2,
     )
-
-
-def _draw_red_box(img: Image.Image, box: PixelBox) -> Image.Image:
-    """Return a copy of img with a red rectangle drawn around box."""
-    annotated = img.copy()
-    draw = ImageDraw.Draw(annotated)
-    draw.rectangle([box.x1, box.y1, box.x2, box.y2], outline="red", width=3)
-    return annotated
 
 
 def _center_crop_box(center_x: int, center_y: int,
@@ -155,41 +146,6 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
         return []
 
 
-# ── Role 3: Validator ───────────────────────────────────────────────────────────
-
-def validate(
-    img: Image.Image,
-    box: PixelBox,
-    instruction: str,
-    role: str = "Validator",
-) -> ValidationResult:
-    """
-    Ask Gemini: does the red-boxed element in `img` match `instruction`?
-    Uses the cheaper validator model.
-    """
-    annotated = _draw_red_box(img, box)
-
-    prompt = (
-        f"You are a GUI verification assistant.\n"
-        f"Target instruction: '{instruction}'\n\n"
-        f"The element inside the red rectangle is highlighted in this screenshot.\n"
-        f"Determine which applies:\n"
-        f"  - 'is_target':          The red box contains exactly the target element.\n"
-        f"  - 'target_elsewhere':   Target exists in image but NOT in the red box.\n"
-        f"  - 'target_not_found':   Target is not visible anywhere in this image.\n\n"
-        f'Return ONLY: {{"result": "is_target" | "target_elsewhere" | "target_not_found"}}'
-    )
-
-    try:
-        raw = invoke_with_image(validator_llm, prompt, annotated, role).strip()
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        data = json.loads(raw)
-        return ValidationResult(result=data["result"])
-    except Exception as e:
-        log.warning("[GROUND] %s failed: %s", role, e)
-        return ValidationResult(result="target_not_found")
-
-
 # ── NMS + Centrality Scoring (ScreenSeekeR paper §4B) ───────────────────────────
 
 def _centrality_score(vote_center: tuple[int, int], candidate: PixelBox, sigma: float = 0.3) -> float:
@@ -232,7 +188,7 @@ def _score_candidates(candidates: list[PlannerCandidate],
 
 def _stage1_reground(img: Image.Image, instruction: str) -> GroundingResult | None:
     """
-    Fast path: one rough ground → crop → precise ground → validate.
+    Fast path: one rough ground → crop → precise ground.
     Returns GroundingResult on success, None on failure.
     """
     img_w, img_h = img.size
@@ -256,21 +212,15 @@ def _stage1_reground(img: Image.Image, instruction: str) -> GroundingResult | No
 
     global_box = _remap_to_global(precise_box, crop_box)
     log.info("[GROUND] Stage 1 precise box=%s", global_box.model_dump())
-    verdict = validate(img, global_box, instruction, "Stage 1 Validator")
-
-    if verdict.result == "is_target":
-        gx, gy = global_box.center()
-        log.info(
-            "[GROUND] Stage 1 succeeded at (%d, %d) in %.1fs",
-            gx,
-            gy,
-            time.perf_counter() - started,
-        )
-        return GroundingResult(x=gx, y=gy, box=global_box, stage="reground",
-                               confidence=0.9, depth=0)
-
-    log.info("[GROUND] Stage 1 failed: Validator returned %s", verdict.result)
-    return None
+    gx, gy = global_box.center()
+    log.info(
+        "[GROUND] Stage 1 succeeded at (%d, %d) in %.1fs",
+        gx,
+        gy,
+        time.perf_counter() - started,
+    )
+    return GroundingResult(x=gx, y=gy, box=global_box, stage="reground",
+                           confidence=0.85, depth=0)
 
 
 # ── Stage 2: bounded ScreenSeekeR fallback ──────────────────────────────────────
@@ -311,29 +261,24 @@ def _stage2_screen_seeker(img: Image.Image, instruction: str) -> GroundingResult
     ranked = _nms(_score_candidates([candidate for candidate, _ in grounded], votes),
                   NMS_IOU_THRESHOLD)
 
-    for index, candidate in enumerate(ranked, start=1):
-        box = next(box for source, box in grounded if source is candidate)
-        log.info("[GROUND] Stage 2 validating candidate %d | score=%.2f", index, candidate.score)
-        verdict = validate(img, box, instruction, f"Stage 2 Validator ({index}/{len(ranked)})")
-        if verdict.result == "is_target":
-            gx, gy = box.center()
-            log.info(
-                "[GROUND] Stage 2 succeeded at (%d, %d) in %.1fs",
-                gx,
-                gy,
-                time.perf_counter() - started,
-            )
-            return GroundingResult(
-                x=gx,
-                y=gy,
-                box=box,
-                stage="screenSeeker",
-                confidence=0.75,
-                depth=1,
-            )
-
-    log.info("[GROUND] Stage 2 failed: Validator rejected all candidates")
-    return None
+    best = ranked[0]
+    box = next(box for source, box in grounded if source is best)
+    gx, gy = box.center()
+    log.info(
+        "[GROUND] Stage 2 succeeded at (%d, %d), score=%.2f in %.1fs",
+        gx,
+        gy,
+        best.score,
+        time.perf_counter() - started,
+    )
+    return GroundingResult(
+        x=gx,
+        y=gy,
+        box=box,
+        stage="screenSeeker",
+        confidence=0.7,
+        depth=1,
+    )
 
 
 # ── Stage 3: Grid Sweep ──────────────────────────────────────────────────────────
@@ -362,18 +307,15 @@ def _stage3_grid_sweep(img: Image.Image, instruction: str) -> GroundingResult | 
             continue
 
         global_box = _remap_to_global(box, quad)
-        verdict = validate(img, global_box, instruction, f"Stage 3 Validator ({i + 1}/4)")
-
-        if verdict.result == "is_target":
-            gx, gy = global_box.center()
-            log.info(
-                "[GROUND] Stage 3 succeeded at (%d, %d) in %.1fs",
-                gx,
-                gy,
-                time.perf_counter() - started,
-            )
-            return GroundingResult(x=gx, y=gy, box=global_box, stage="grid_sweep",
-                                   confidence=0.6, depth=0)
+        gx, gy = global_box.center()
+        log.info(
+            "[GROUND] Stage 3 succeeded at (%d, %d) in %.1fs",
+            gx,
+            gy,
+            time.perf_counter() - started,
+        )
+        return GroundingResult(x=gx, y=gy, box=global_box, stage="grid_sweep",
+                               confidence=0.55, depth=0)
 
     log.info("[GROUND] Stage 3 failed: target not confirmed")
     return None

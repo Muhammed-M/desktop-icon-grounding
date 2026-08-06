@@ -1,28 +1,23 @@
-"""Load and format blog posts from the local JSON data below."""
+"""Load blog posts directly from the embedded data below."""
 from __future__ import annotations
 
-import json
 import logging
 
 from .schemas import Post
 
 log = logging.getLogger(__name__)
 
-def fetch_posts(limit: int = 10) -> list[Post]:
-    """Return the first `limit` validated posts from the embedded JSON data."""
+def load_posts(limit: int = 10) -> list[Post]:
+    """Return the first `limit` validated posts from the local data list."""
     if limit < 0:
         raise ValueError("limit must be zero or greater")
 
-    raw_posts = json.loads(data)
-    if not isinstance(raw_posts, list):
-        raise ValueError("Embedded post data must be a JSON list")
-
-    posts = [Post.model_validate(item) for item in raw_posts[:limit]]
-    log.info("[DATA] Parsed %d posts from embedded JSON", len(posts))
+    posts = [Post.model_validate(item) for item in data[:limit]]
+    log.info("[DATA] Loaded %d local posts", len(posts))
     return posts
 
 
-data = r"""[
+data = [
   {
     "userId": 1,
     "id": 1,
@@ -623,4 +618,4 @@ data = r"""[
     "title": "at nam consequatur ea labore ea harum",
     "body": "cupiditate quo est a modi nesciunt soluta\nipsa voluptas error itaque dicta in\nautem qui minus magnam et distinctio eum\naccusamus ratione error aut"
   }
-]"""
+]

@@ -9,11 +9,11 @@ Based on the **ScreenSpot-Pro** paper (Li et al., 2025): [arxiv.org/abs/2504.079
 
 ## How It Works
 
-The system uses Gemini in three roles to implement the paper's two-stage grounding strategy:
+The system uses Gemini for grounding and planning with a three-stage fallback strategy:
 
 | Stage | Method | Description |
 |---|---|---|
-| 1 | **ReGround** | Fast: rough ground → crop → precise ground → validate |
+| 1 | **ReGround** | Fast: rough ground → crop → precise ground |
 | 2 | **ScreenSeekeR** | Bounded fallback: planner + up to 3 scored candidates + NMS |
 | 3 | **Grid Sweep** | Last resort: brute-force quadrant scan |
 
@@ -48,7 +48,7 @@ Prints detected coordinates and saves an annotated screenshot to `evidence/`.
 
 ### Run the full automation
 ```bash
-# Fetches 10 posts, launches Notepad, types each post, saves to Desktop/tjm-project/
+# Loads 10 embedded posts and saves them through Notepad to Desktop/tjm-project/
 uv run python main.py
 ```
 
@@ -63,10 +63,9 @@ desktop-icon-grounding/
 │   ├── llm.py             # Shared LangChain Gemini models and image calls
 │   ├── schemas.py         # All Pydantic data models (single source of truth)
 │   ├── capture.py         # Screenshot capture
-│   ├── grounding.py       # Core grounding pipeline (3 stages, 3 Gemini roles)
+│   ├── grounding.py       # Core three-stage grounding pipeline
 │   ├── actions.py         # Mouse/keyboard wrappers
 │   ├── app_state.py       # Window polling
-│   ├── popup_handler.py   # Generic dialog resolver
 │   ├── data_source.py     # Embedded post data loader
 │   ├── annotate.py        # Evidence screenshot annotation
 │   └── orchestrator.py    # Sequential 10-post automation loop
@@ -86,7 +85,6 @@ All settings live in `.env` (see `.env.example`):
 |---|---|---|
 | `GEMINI_API_KEY` | — | Required |
 | `PLANNER_MODEL` | `gemini-3.5-flash-lite` | Grounder + Planner |
-| `VALIDATOR_MODEL` | `gemini-3.1-flash-lite` | Validator |
 | `CROP_SIZE` | `640` | Crop size for ReGround (px) |
 | `DILATION_PX` | `20` | Box padding before cropping |
 | `TYPE_METHOD` | `clipboard` | Text injection method |

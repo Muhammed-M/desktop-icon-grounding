@@ -9,7 +9,7 @@ from langchain.messages import HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from PIL import Image
 
-from .config import GEMINI_API_KEY, PLANNER_MODEL, VALIDATOR_MODEL
+from .config import GEMINI_API_KEY, PLANNER_MODEL
 
 log = logging.getLogger(__name__)
 
@@ -19,13 +19,6 @@ planner_llm = ChatGoogleGenerativeAI(
     api_key=GEMINI_API_KEY,
     max_retries=2,
 )
-
-validator_llm = ChatGoogleGenerativeAI(
-    model=VALIDATOR_MODEL,
-    api_key=GEMINI_API_KEY,
-    max_retries=2,
-)
-
 
 def invoke_with_image(
     llm: ChatGoogleGenerativeAI,

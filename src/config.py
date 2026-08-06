@@ -23,7 +23,6 @@ def _get_required_env(name: str) -> str:
 # Gemini
 GEMINI_API_KEY = _get_required_env("GEMINI_API_KEY")
 PLANNER_MODEL = os.getenv("PLANNER_MODEL", "gemini-3.5-flash-lite")
-VALIDATOR_MODEL = os.getenv("VALIDATOR_MODEL", "gemini-3.1-flash-lite")
 
 # Grounding
 CROP_SIZE = int(os.getenv("CROP_SIZE", "640"))

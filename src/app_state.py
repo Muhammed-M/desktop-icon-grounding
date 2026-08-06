@@ -43,6 +43,24 @@ def wait_for_window_to_close(title_substring: str, timeout: float = 2.0) -> bool
     return False
 
 
+def focus_window(title_substring: str) -> bool:
+    """Restore and focus the most recently found matching window."""
+    windows = gw.getWindowsWithTitle(title_substring)
+    if not windows:
+        return False
+
+    window = windows[-1]
+    try:
+        if window.isMinimized:
+            window.restore()
+        window.activate()
+        time.sleep(0.2)
+        return True
+    except Exception as exc:
+        log.warning("[WINDOW] Could not focus '%s': %s", title_substring, exc)
+        return False
+
+
 def window_exists(title_substring: str) -> bool:
     """Non-blocking check: is a window with this title currently open?"""
     return bool(gw.getWindowsWithTitle(title_substring))

@@ -36,7 +36,7 @@ The solution is not a better model — it is a smarter **zoom strategy**.
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │                     Sequential Orchestrator                      │
-│  fetch_posts → [for each post]:                                  │
+│  load local posts → [for each post]:                             │
 │    screenshot → ground_icon → launch → type_save → close → next  │
 └────────────────────┬─────────────────────────────────────────────┘
                      │
@@ -81,7 +81,7 @@ _(All coordinates normalised to 0–1000 in Gemini's `box_2d` format)_
 
 ### Stage 2: ScreenSeekeR (Bounded Fallback)
 
-Triggered when Stage 1's validation fails. Based directly on the ScreenSpot-Pro paper (Li et al., 2025):
+Triggered when Stage 1 cannot produce a precise crop result. Based directly on the ScreenSpot-Pro paper (Li et al., 2025):
 
 1. **Planner call:** Ask Gemini to reason about where the target icon likely lives in spatial terms (e.g., "probably in the desktop icon grid, top-left quadrant, near the Recycle Bin")
 2. **Candidate scoring:** Each planner candidate region is scored using the **centrality formula** from the paper:
@@ -94,11 +94,11 @@ Triggered when Stage 1's validation fails. Based directly on the ScreenSpot-Pro 
 
 3. **NMS:** Overlapping candidates above 50% IoU are pruned
 4. **Bounded search:** Ground at most the top three candidate crops to avoid runaway API latency
-5. **Validator** checks ranked results and returns the first confirmed target
+5. Return the highest-ranked grounded result
 
 ### Stage 3: Grid Sweep (Last Resort)
 
-Divides the screen into 4 quadrants and queries the Grounder on each. First validated match is returned.
+Divides the screen into 4 quadrants and queries the Grounder on each. The first match is returned.
 
 ---
 
@@ -107,7 +107,6 @@ Divides the screen into 4 quadrants and queries the Grounder on each. First vali
 | Role | Model | Reason |
 |---|---|---|
 | **Planner + Grounder** | `gemini-3.5-flash-lite` | Multimodal reasoning and GUI element localization |
-| **Validator** | `gemini-3.1-flash-lite` | Separate model for independent result validation |
 
 **Why not local OS-Atlas-7B:**  
 Hosting a 7B parameter model requires 8GB VRAM, CUDA setup, and a local inference server. For a 3-hour deliverable, the operational overhead is prohibitive. Gemini's API delivers equivalent grounding quality with a single `pip install`.
@@ -121,16 +120,15 @@ Template matching requires the exact icon image as a reference. The task require
 
 | Failure Mode | Detection | Mitigation |
 |---|---|---|
-| Icon not found (Stage 1) | Validator returns `target_not_found` | Fallback to Stage 2 |
-| Icon not found (Stage 2) | Recursion exhausts depth | Fallback to Stage 3 |
+| Icon not found (Stage 1) | Rough or precise grounder returns no box | Fallback to Stage 2 |
+| Icon not found (Stage 2) | Planner candidates produce no box | Fallback to Stage 3 |
 | Icon completely missing | Grid sweep fails | Skip iteration, log error, continue |
 | Notepad fails to launch | `wait_for_window` times out | Retry double-click once, then skip |
-| Unexpected popup | `popup_handler` detects state mismatch | Gemini describes dismiss button → grounding locates it → click |
 | API rate limit | Exception on Gemini call | Exponential backoff (3 attempts) |
-| Save dialog grounding fails | `locate_icon` returns None | Fall through to `Enter` keypress |
+| Save As does not open | Window polling times out | Stop that post and close Notepad cleanly |
 | Unicode/special chars in text | `pyautogui.write()` drops chars | Clipboard paste (`pyperclip + Ctrl+V`) handles all characters |
 
-**Generic popup handling** is the key robustness insight: instead of hardcoding dialog button labels, we ask Gemini to describe what is blocking the screen and what to click to dismiss it. This works for any unexpected dialog without prior knowledge.
+The normal workflow avoids popup analysis. It removes only the exact output target before Save As, verifies the pasted text, confirms that Notepad created the file, closes Notepad, and presses Win+D before the next post.
 
 ---
 

@@ -2,7 +2,7 @@
 orchestrator.py — sequential desktop automation loop.
 
 Workflow:
-  1. Fetches 10 posts
+  1. Loads 10 embedded posts
   2. For each post: desktop → screenshot → ground icon → launch → type → save → close
   3. Handles errors per-iteration without crashing the full run
 
@@ -17,14 +17,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
-from .actions import double_click, hotkey, press, show_desktop, type_text
+from .actions import double_click, hotkey, press, replace_text, show_desktop, type_text
 from .annotate import save_annotation
-from .app_state import wait_for_window, wait_for_window_to_close
+from .app_state import focus_window, wait_for_window, wait_for_window_to_close
 from .capture import take_screenshot
 from .config import EVIDENCE_DIR, LOGS_DIR
-from .data_source import fetch_posts
+from .data_source import load_posts
 from .grounding import locate_icon
-from .popup_handler import resolve_popups
 from .schemas import GroundingResult, Post
 
 # ── Logging setup ────────────────────────────────────────────────────────────────
@@ -42,34 +41,31 @@ DESKTOP_DIR = Path.home() / "Desktop" / "tjm-project"
 NOTEPAD_WINDOW_TITLE = "Notepad"
 
 
-def _file_version(path: Path) -> int | None:
-    """Return a value that changes when a file is created or overwritten."""
-    return path.stat().st_mtime_ns if path.exists() else None
-
-
-def _wait_for_file_saved(path: Path, previous_version: int | None, timeout: float = 2.0) -> bool:
-    """Poll until `path` is created or its modification time changes."""
+def _wait_for_file_created(path: Path, timeout: float = 1.0) -> bool:
+    """Poll briefly until Notepad creates a non-empty output file."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if path.exists() and _file_version(path) != previous_version:
-            return True
-        time.sleep(0.1)
+        try:
+            if path.stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.05)
     return False
 
 
-def _remove_unchanged_output(path: Path, expected_content: str) -> None:
-    """Remove a previous app-generated copy so Save As will not ask to overwrite."""
+def _prepare_output_path(path: Path) -> None:
+    """Remove this run's exact output target so Save As cannot ask to overwrite."""
     if not path.exists():
         return
     try:
-        if path.read_text(encoding="utf-8-sig") == expected_content:
-            path.unlink()
-            log.info("[SAVE] Removed unchanged previous output: %s", path.name)
-    except (OSError, UnicodeError):
-        log.warning("[SAVE] Could not inspect existing output; it will not be removed")
+        path.unlink()
+        log.info("[SAVE] Replacing previous output: %s", path.name)
+    except OSError as exc:
+        raise RuntimeError(f"Could not replace existing output {path}: {exc}") from exc
 
 
-# ── LangGraph State ──────────────────────────────────────────────────────────────
+# ── Workflow state ───────────────────────────────────────────────────────────────
 
 class State(TypedDict):
     posts: list[Post]
@@ -77,13 +73,14 @@ class State(TypedDict):
     grounding_result: GroundingResult | None
     errors: list[str]
     completed: list[int]
+    abort: bool
 
 
-# ── Node: fetch posts ────────────────────────────────────────────────────────────
+# ── Node: load posts ─────────────────────────────────────────────────────────────
 
-def node_fetch_posts(state: State) -> State:
+def node_load_posts(state: State) -> State:
     log.info("[DATA] Loading the first 10 local posts")
-    posts = fetch_posts(limit=10)
+    posts = load_posts(limit=10)
     log.info("[DATA] Ready: %d posts", len(posts))
     return {**state, "posts": posts}
 
@@ -136,19 +133,20 @@ def node_launch_notepad(state: State) -> State:
     log.info("[APP] Opening Notepad at (%d, %d)", result.x, result.y)
     double_click(result.x, result.y)
 
-    launched = wait_for_window(NOTEPAD_WINDOW_TITLE)
+    launched = wait_for_window(NOTEPAD_WINDOW_TITLE, timeout=4)
     if not launched:
         # Retry once
         log.warning("[APP] Notepad did not open; retrying once")
         double_click(result.x, result.y)
-        launched = wait_for_window(NOTEPAD_WINDOW_TITLE)
+        launched = wait_for_window(NOTEPAD_WINDOW_TITLE, timeout=4)
 
     if not launched:
         error = f"Post {post.id}: Notepad failed to launch"
         log.error("[APP] %s", error)
         return {**state, "errors": state["errors"] + [error], "grounding_result": None}
 
-    log.info("[APP] Notepad ready in %.1fs", time.perf_counter() - started)
+    focus_window(NOTEPAD_WINDOW_TITLE)
+    log.info("[APP] Notepad ready and focused in %.1fs", time.perf_counter() - started)
     return state
 
 
@@ -158,35 +156,47 @@ def node_type_and_save(state: State) -> State:
     post = state["posts"][state["current_index"]]
     content = post.format_content()
     save_path = DESKTOP_DIR / post.filename()
-    _remove_unchanged_output(save_path, content)
-    previous_version = _file_version(save_path)
+    try:
+        _prepare_output_path(save_path)
+    except RuntimeError as exc:
+        log.error("[SAVE] %s", exc)
+        return {**state, "errors": state["errors"] + [str(exc)], "grounding_result": None}
     started = time.perf_counter()
 
-    log.info("[SAVE] Post %d: pasting %d characters", post.id, len(content))
+    log.info("[EDIT] Post %d: pasting and verifying %d characters", post.id, len(content))
     paste_started = time.perf_counter()
-    type_text(content)
-    log.info("[SAVE] Post %d: paste finished in %.1fs", post.id, time.perf_counter() - paste_started)
+    pasted = replace_text(content)
+    if not pasted:
+        log.warning("[EDIT] Post %d: paste check failed; focusing and retrying once", post.id)
+        focus_window(NOTEPAD_WINDOW_TITLE)
+        pasted = replace_text(content)
+    if not pasted:
+        error = f"Post {post.id}: Could not verify pasted content"
+        log.error("[EDIT] %s", error)
+        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
+    log.info("[EDIT] Post %d: paste verified in %.1fs", post.id, time.perf_counter() - paste_started)
 
     log.info("[SAVE] Post %d: opening Save As", post.id)
-    hotkey("ctrl", "s")
-    time.sleep(0.5)
+    hotkey("ctrl", "shift", "s")
+    if not wait_for_window("Save As", timeout=3):
+        error = f"Post {post.id}: Save As dialog did not open"
+        log.error("[SAVE] %s", error)
+        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
+    focus_window("Save As")
 
     log.info("[SAVE] Post %d: entering path %s", post.id, save_path)
     hotkey("ctrl", "a")
     type_text(str(save_path))
     press("enter")
 
-    saved = _wait_for_file_saved(save_path, previous_version)
-    if not saved:
-        log.warning("[SAVE] Post %d: file not confirmed; checking for a popup", post.id)
-        resolve_popups("The file is saved and no Save As or overwrite dialog is open")
-        saved = _wait_for_file_saved(save_path, previous_version)
+    saved = _wait_for_file_created(save_path)
 
     if not saved:
         error = f"Post {post.id}: Could not confirm saved file {save_path}"
         log.error("[SAVE] %s", error)
         return {**state, "errors": state["errors"] + [error], "grounding_result": None}
 
+    wait_for_window_to_close("Save As", timeout=1)
     log.info("[SAVE] Post %d saved in %.1fs: %s", post.id, time.perf_counter() - started, save_path)
     return state
 
@@ -196,18 +206,37 @@ def node_type_and_save(state: State) -> State:
 def node_close_notepad(state: State) -> State:
     post = state["posts"][state["current_index"]]
     log.info("[APP] Closing Notepad for post %d", post.id)
+
+    if state["grounding_result"] is None:
+        press("esc")
+    focus_window(NOTEPAD_WINDOW_TITLE)
     hotkey("alt", "f4")
 
-    closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE)
+    if state["grounding_result"] is None:
+        time.sleep(0.3)
+        press("right")
+        press("enter")
+
+    closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE, timeout=1.5)
     if not closed:
-        log.warning("[APP] Notepad still open; checking for a blocking popup")
-        resolve_popups("Notepad is closed and no save confirmation dialog is visible")
-        closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE)
+        log.warning("[APP] Notepad still open; retrying Alt+F4 once")
+        press("esc")
+        hotkey("alt", "f4")
+        if state["grounding_result"] is None:
+            time.sleep(0.3)
+            press("right")
+            press("enter")
+        closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE, timeout=1.5)
 
     if not closed:
         error = f"Post {post.id}: Notepad did not close"
         log.error("[APP] %s", error)
-        state = {**state, "errors": state["errors"] + [error], "grounding_result": None}
+        state = {
+            **state,
+            "errors": state["errors"] + [error],
+            "grounding_result": None,
+            "abort": True,
+        }
 
     log.info("[DESKTOP] Pressing Win+D before the next post")
     show_desktop()
@@ -236,6 +265,7 @@ def node_skip(state: State) -> State:
 
 def main() -> None:
     DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
+    log.info("[SETUP] Output directory ready: %s", DESKTOP_DIR)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -251,8 +281,9 @@ def main() -> None:
         "grounding_result": None,
         "errors": [],
         "completed": [],
+        "abort": False,
     }
-    state = node_fetch_posts(state)
+    state = node_load_posts(state)
 
     while state["current_index"] < len(state["posts"]):
         state = node_ground_icon(state)
@@ -267,6 +298,9 @@ def main() -> None:
 
         state = node_type_and_save(state)
         state = node_close_notepad(state)
+        if state["abort"]:
+            log.error("[RUN] Stopping because Notepad could not be closed safely")
+            break
         state = node_advance(state) if state["grounding_result"] else node_skip(state)
 
     log.info("[RUN] Finished in %.1fs", time.perf_counter() - run_started)

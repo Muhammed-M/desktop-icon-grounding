@@ -105,11 +105,6 @@ class GroundingResult(BaseModel):
     depth: int = Field(0, description="Recursion depth where target was found")
 
 
-class ValidationResult(BaseModel):
-    """Output of the Validator prompt."""
-    result: Literal["is_target", "target_elsewhere", "target_not_found"]
-
-
 class PlannerCandidate(BaseModel):
     """A single region candidate returned by the Planner step."""
     description: str          # human-readable area description

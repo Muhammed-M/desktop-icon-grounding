@@ -36,8 +36,8 @@ def hotkey(*keys: str) -> None:
 
 
 def show_desktop() -> None:
-    """Show the Windows desktop using Win+D."""
-    hotkey("win", "d")
+    """Show the Windows desktop using Win+M."""
+    hotkey("win", "m")
 
 
 def press(key: str) -> None:
@@ -58,6 +58,21 @@ def type_text(text: str) -> None:
         hotkey("ctrl", "v")
     else:
         pyautogui.write(text, interval=0.02)
+
+
+def replace_text(text: str) -> bool:
+    """Replace the focused editor content and verify that the paste succeeded."""
+    hotkey("ctrl", "a")
+    type_text(text)
+    time.sleep(0.1)
+
+    hotkey("ctrl", "a")
+    hotkey("ctrl", "c")
+    time.sleep(0.05)
+
+    actual = pyperclip.paste().replace("\r\n", "\n")
+    expected = text.replace("\r\n", "\n")
+    return actual == expected
 
 
 def move_to(x: int, y: int) -> None:
