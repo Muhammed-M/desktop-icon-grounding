@@ -9,8 +9,8 @@ log = logging.getLogger(__name__)
 
 def load_posts(limit: int = 10) -> list[Post]:
     """Return the first `limit` validated posts from the local data list."""
-    if limit < 0:
-        raise ValueError("limit must be zero or greater")
+    if not 1 <= limit <= len(data):
+        raise ValueError(f"limit must be between 1 and {len(data)}")
 
     posts = [Post.model_validate(item) for item in data[:limit]]
     log.info("[DATA] Loaded %d local posts", len(posts))

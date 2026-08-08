@@ -1,97 +1,97 @@
 # Desktop Icon Grounding
 
-Vision-based desktop automation using dynamic icon grounding.  
-Locates any on-screen element from a natural-language description — no hardcoded coordinates.
+Windows desktop automation that finds an icon from a natural-language instruction. The grounding layer is generic; the full task uses it to open Notepad and save local posts.
 
-Based on the **ScreenSpot-Pro** paper (Li et al., 2025): [arxiv.org/abs/2504.07981](https://arxiv.org/abs/2504.07981)
+Based on ReGround and ScreenSeekeR from the [ScreenSpot-Pro paper](https://arxiv.org/abs/2504.07981).
 
----
+## Grounding flow
 
-## How It Works
+1. **ReGround:** rough full-screen ground → centred crop → precise re-ground.
+2. **ScreenSeekeR:** bounded planner search with centrality scoring, NMS, up to three candidates, and depth two.
+3. **Grid Sweep:** final four-quadrant fallback.
 
-The system uses Gemini for grounding and planning with a three-stage fallback strategy:
-
-| Stage | Method | Description |
-|---|---|---|
-| 1 | **ReGround** | Fast: rough ground → crop → precise ground |
-| 2 | **ScreenSeekeR** | Bounded fallback: planner + up to 3 scored candidates + NMS |
-| 3 | **Grid Sweep** | Last resort: brute-force quadrant scan |
-
----
+The normal ReGround path uses two LLM calls. A separate validator LLM is not used. In the Notepad task, Windows confirms whether the expected application actually opened.
 
 ## Setup
 
-**1. Copy and configure `.env`:**
-```bash
-cp .env.example .env
-# Edit .env and add your GEMINI_API_KEY
-```
+Create a Notepad desktop shortcut, then:
 
-**2. Install dependencies (requires [uv](https://docs.astral.sh/uv/)):**
-```bash
+```powershell
+Copy-Item .env.example .env
+# Add GEMINI_API_KEY to .env
 uv sync
 ```
 
----
+Important `.env` settings:
 
-## Usage
+```dotenv
+POST_LIMIT=1
+ACTION_PAUSE=0.1
+ENABLE_LLM_POPUP_RECOVERY=true
+PLANNER_MODEL=gemini-3.5-flash-lite
+GROUNDER_MODEL=gemini-3.5-flash-lite
+```
 
-### Test icon detection (standalone)
-```bash
-# Detect any icon from a natural language prompt
-uv run python test_grounding.py "Notepad desktop icon"
-uv run python test_grounding.py "Recycle Bin"
+Posts are loaded directly from `src/data_source.py`. There is no HTTP fetching.
+
+## Standalone icon test
+
+```powershell
+uv run python test_grounding.py "Recycle Bin desktop icon"
 uv run python test_grounding.py "Chrome browser shortcut"
 ```
 
-Prints detected coordinates and saves an annotated screenshot to `evidence/`.
+The test presses Win+M twice, captures a fresh screenshot, runs the same grounding pipeline as the main application, saves annotated evidence, prints the result, and right-clicks the detected location. It creates no post files.
 
-### Run the full automation
-```bash
-# Loads 10 embedded posts and saves them through Notepad to Desktop/tjm-project/
-uv run python main.py
+## Full Notepad task
+
+```powershell
+uv run python main.py "Notepad desktop icon shortcut"
 ```
 
----
+For every configured post, the application:
 
-## Project Structure
+1. Presses Win+M twice and takes a fresh screenshot.
+2. Grounds the Notepad icon and double-clicks it.
+3. Confirms a new Notepad window through its exact Windows handle.
+4. Re-grounds from a fresh screenshot if opening fails, with two retries.
+5. Pastes and verifies the post.
+6. Saves `Desktop/tjm-project/post_<id>.txt`.
+7. Closes the exact Notepad handle and confirms it disappeared.
+8. Presses Win+M twice before continuing.
 
+Normal actions use PyAutoGUI and Windows APIs. LLM popup recovery is called at most once and only after a deterministic action fails.
+
+## Tests
+
+```powershell
+uv run python -m unittest discover -s tests -v
 ```
+
+The automated tests mock desktop actions; they do not control the real mouse or keyboard.
+
+## Project structure
+
+```text
 desktop-icon-grounding/
 ├── src/
-│   ├── config.py          # Settings loaded from .env
-│   ├── llm.py             # Shared LangChain Gemini models and image calls
-│   ├── schemas.py         # All Pydantic data models (single source of truth)
-│   ├── capture.py         # Screenshot capture
-│   ├── grounding.py       # Core three-stage grounding pipeline
-│   ├── actions.py         # Mouse/keyboard wrappers
-│   ├── app_state.py       # Window polling
-│   ├── data_source.py     # Embedded post data loader
-│   ├── annotate.py        # Evidence screenshot annotation
-│   └── orchestrator.py    # Sequential 10-post automation loop
-├── test_grounding.py      # Standalone icon detection test
-├── design_doc.md          # Part 1: Design document
-├── pyproject.toml
-└── .env.example
+│   ├── actions.py             # PyAutoGUI wrappers and Win+M
+│   ├── annotate.py            # Evidence annotations
+│   ├── app_state.py           # Exact Windows-handle checks
+│   ├── capture.py             # Screenshot capture
+│   ├── config.py              # dotenv configuration
+│   ├── data_source.py         # Embedded local posts
+│   ├── desktop_grounding.py   # Shared desktop grounding operation
+│   ├── grounding.py           # Three-stage grounding pipeline
+│   ├── llm.py                 # LangChain Gemini image calls
+│   ├── orchestrator.py        # Sequential Notepad workflow
+│   ├── popup_recovery.py      # Failure-only popup recovery
+│   └── schemas.py             # Shared Pydantic models
+├── tests/                     # Mocked unit/workflow tests
+├── test_grounding.py          # Generic standalone test
+├── main.py                    # Full task entry point
+├── implementation_plan.md     # Agreed implementation specification
+└── design_doc.md
 ```
 
----
-
-## Configuration
-
-All settings live in `.env` (see `.env.example`):
-
-| Key | Default | Description |
-|---|---|---|
-| `GEMINI_API_KEY` | — | Required |
-| `PLANNER_MODEL` | `gemini-3.5-flash-lite` | Grounder + Planner |
-| `CROP_SIZE` | `640` | Crop size for ReGround (px) |
-| `DILATION_PX` | `20` | Box padding before cropping |
-| `TYPE_METHOD` | `clipboard` | Text injection method |
-
----
-
-## Evidence
-
-Annotated screenshots are saved to `evidence/` after each run.  
-Required deliverables: icon detected in top-left, center, and bottom-right positions.
+Run summaries are saved in `logs/`; grounding evidence is saved in `evidence/`.

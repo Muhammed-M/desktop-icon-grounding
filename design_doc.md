@@ -1,153 +1,119 @@
-# Design Document: Vision-Based Desktop Automation with Dynamic Icon Grounding
+# Design Document: Vision-Based Desktop Automation
 
-**Author:** [Your Name]  
-**Date:** August 2026  
-**Project:** TJM Labs Take-Home — Part 1
+## 1. Objective
 
----
+The system finds a Windows desktop icon from a natural-language instruction without hardcoded coordinates or reference templates. The take-home workflow uses this generic grounder to launch Notepad and create post files, while `test_grounding.py` can test any desktop icon independently.
 
-## 1. Objective & Assumptions
+Assumptions:
 
-**Objective:** Build a Python system that dynamically locates any desktop icon from a natural-language description, using only raw screenshots and a vision LLM — no hardcoded coordinates, no template matching, no OS-level UI hooks.
+- Windows 10/11 at 1920×1080;
+- a Notepad shortcut exists on the desktop;
+- the Gemini API is available;
+- the user starts the full task with a Notepad icon instruction;
+- posts are embedded locally and require no network fetch.
 
-**Assumptions:**
-- Windows 10/11 at 1920×1080 resolution
-- A Notepad shortcut icon exists on the desktop before running
-- Default Windows icon size and DPI settings
-- Icons are visible (not behind fullscreen windows)
-- Internet access available for Gemini API calls
+## 2. Architecture
 
----
-
-## 2. The Core Problem: Why This is Hard
-
-Desktop icons occupy an average of **0.07% of a 1920×1080 screen** — roughly a 36×36 pixel target on a 2.07 million pixel canvas. Standard vision models fed a raw full-resolution screenshot fail dramatically:
-
-- GPT-4o achieves only **0.8% accuracy** on direct coordinate prediction from full screenshots (ScreenSpot-Pro, Li et al. 2025)
-- Icons lose visual detail when a model down-samples a 1080p image to fit its context window
-- Small, densely-packed icons look nearly identical to each other at reduced resolution
-
-The solution is not a better model — it is a smarter **zoom strategy**.
-
----
-
-## 3. System Architecture
-
-```
-┌──────────────────────────────────────────────────────────────────┐
-│                     Sequential Orchestrator                      │
-│  load local posts → [for each post]:                             │
-│    screenshot → ground_icon → launch → type_save → close → next  │
-└────────────────────┬─────────────────────────────────────────────┘
-                     │
-                     ▼
-         ┌────────────────────────┐
-         │   locate_icon(img, T)  │  ← grounding.py
-         └────────────┬───────────┘
-                      │
-          ┌───────────▼──────────┐
-          │  Stage 1: ReGround   │  Fast path — 1 round-trip crop
-          └───────────┬──────────┘
-                      │ fail
-          ┌───────────▼──────────┐
-          │ Stage 2: ScreenSeekR │  Bounded planner-guided search
-          └───────────┬──────────┘
-                      │ fail
-          ┌───────────▼──────────┐
-          │  Stage 3: Grid Sweep │  Brute-force quadrant scan
-          └──────────────────────┘
+```text
+CLI instruction
+      ↓
+desktop_grounding: Win+M → screenshot → locate_icon
+      ↓
+grounding: ReGround → ScreenSeekeR → Grid Sweep
+      ↓
+orchestrator: open → verify → paste → save → close → repeat
 ```
 
----
+Grounding is isolated from Notepad logic. Both `main.py` and `test_grounding.py` use the same desktop-grounding service, which prevents the standalone test from drifting away from the production flow.
 
-## 4. Grounding Strategy
+The planner and grounder use separate LangChain model instances configured by `PLANNER_MODEL` and `GROUNDER_MODEL`. They may use the same model name, but can be tuned independently.
 
-### Stage 1: ReGround (Fast Path)
+## 3. Grounding strategy
 
-1. Send the full 1920×1080 screenshot to Gemini → rough bounding box
-2. Crop a **640×640 pixel** region centred on the rough box centre
-3. Re-send the cropped image → precise bounding box on the zoom
-4. Remap coordinates back to global screen space
-5. Validate with a second Gemini call (red-box confirmation)
+Desktop icons are small relative to a full HD screenshot. The design follows the ScreenSpot-Pro finding that reducing the visual search area improves grounding accuracy.
 
-**Why this works:** The icon now occupies ~20× more of the image, so the model resolves fine details that were invisible at full resolution.
+### ReGround
 
-**Coordinate remapping:**
-```
-global_x = crop_left + (relative_x / crop_width)
-global_y = crop_top  + (relative_y / crop_height)
-```
-_(All coordinates normalised to 0–1000 in Gemini's `box_2d` format)_
+ReGround is the normal fast path:
 
-### Stage 2: ScreenSeekeR (Bounded Fallback)
+1. Ground the instruction on the full screenshot.
+2. Centre a configurable crop around the rough prediction.
+3. Ground the same instruction inside the crop.
+4. Remap the precise crop box to full-screen pixels.
 
-Triggered when Stage 1 cannot produce a precise crop result. Based directly on the ScreenSpot-Pro paper (Li et al., 2025):
+This path uses two LLM calls. The second, zoomed call resolves details lost when the full screen is downsampled.
 
-1. **Planner call:** Ask Gemini to reason about where the target icon likely lives in spatial terms (e.g., "probably in the desktop icon grid, top-left quadrant, near the Recycle Bin")
-2. **Candidate scoring:** Each planner candidate region is scored using the **centrality formula** from the paper:
+### ScreenSeekeR
 
-   ```
-   score = Σ exp( -((x' - 0.5)² + (y' - 0.5)²) / (2 × 0.3²) )
-   ```
+If ReGround fails, a planner proposes up to three likely regions. Grounding votes score those candidates by their centrality, and NMS removes strong overlap. The highest-ranked candidates are searched recursively. Search stops at depth two or when a crop is at most 1280 pixels on its longest side, where direct grounding is used.
 
-   where `x'` and `y'` are vote-centre coordinates normalised inside the candidate box.
+Every nested result is remapped through its parent viewport to the original screenshot. Strict candidate and depth limits bound API latency.
 
-3. **NMS:** Overlapping candidates above 50% IoU are pruned
-4. **Bounded search:** Ground at most the top three candidate crops to avoid runaway API latency
-5. Return the highest-ranked grounded result
+### Grid Sweep
 
-### Stage 3: Grid Sweep (Last Resort)
+The final project-specific fallback divides the screenshot into four quadrants and grounds each sequentially. The first match is remapped to full-screen pixels. If every quadrant fails, grounding returns `None` rather than guessing.
 
-Divides the screen into 4 quadrants and queries the Grounder on each. The first match is returned.
+## 4. Desktop and action flow
 
----
+Win+M is pressed twice before every screenshot and after every cleaned iteration. Unlike Win+D, repeated Win+M presses do not restore minimized windows.
 
-## 5. Model Selection Rationale
+For each post:
 
-| Role | Model | Reason |
-|---|---|---|
-| **Planner + Grounder** | `gemini-3.5-flash-lite` | Multimodal reasoning and GUI element localization |
+1. Capture a fresh desktop screenshot and ground Notepad.
+2. Record existing top-level window handles.
+3. Double-click the grounded centre.
+4. Confirm that a new Notepad window handle appeared.
+5. If opening fails, close unexpected new windows, minimize again, capture again, and re-run all grounding stages. Two retries are allowed.
+6. Focus the exact Notepad handle and verify the foreground handle.
+7. Paste through the clipboard and verify by copying the editor content back.
+8. Open Save As, paste the full output path, and confirm a non-empty file exists.
+9. Close the exact Notepad handle directly and confirm it disappeared.
+10. Minimize all windows and continue.
 
-**Why not local OS-Atlas-7B:**  
-Hosting a 7B parameter model requires 8GB VRAM, CUDA setup, and a local inference server. For a 3-hour deliverable, the operational overhead is prohibitive. Gemini's API delivers equivalent grounding quality with a single `pip install`.
+The exact handle avoids false positives from old, hidden, or similarly titled windows. A cleanup failure aborts the run because continuing with an old Notepad window would make later checks unreliable.
 
-**Why not template matching (cv2.matchTemplate):**  
-Template matching requires the exact icon image as a reference. The task requires finding icons we may have never seen before, from a natural-language description only. A vision LLM with `box_2d` grounding is the only approach that satisfies this constraint.
+## 5. Validation and recovery
 
----
+A separate grounding-validator LLM is intentionally omitted from the normal path. ReGround already makes two grounding decisions, and the full task has a stronger real-world check: the expected Notepad window must appear after the click.
 
-## 6. Robustness Strategy
+Normal validation is deterministic:
 
-| Failure Mode | Detection | Mitigation |
-|---|---|---|
-| Icon not found (Stage 1) | Rough or precise grounder returns no box | Fallback to Stage 2 |
-| Icon not found (Stage 2) | Planner candidates produce no box | Fallback to Stage 3 |
-| Icon completely missing | Grid sweep fails | Skip iteration, log error, continue |
-| Notepad fails to launch | `wait_for_window` times out | Retry double-click once, then skip |
-| API rate limit | Exception on Gemini call | Exponential backoff (3 attempts) |
-| Save As does not open | Window polling times out | Stop that post and close Notepad cleanly |
-| Unicode/special chars in text | `pyautogui.write()` drops chars | Clipboard paste (`pyperclip + Ctrl+V`) handles all characters |
+| Step | Check |
+|---|---|
+| Grounding | Schema-valid bounded coordinates |
+| Launch | New Notepad window handle |
+| Focus | Foreground handle equals Notepad handle |
+| Paste | Clipboard round-trip matches expected content |
+| Save | Exact output exists and is non-empty |
+| Close | Exact Notepad handle disappears |
 
-The normal workflow avoids popup analysis. It removes only the exact output target before Save As, verifies the pasted text, confirms that Notepad created the file, closes Notepad, and presses Win+D before the next post.
+Unexpected-popup recovery is failure-only. After deterministic retries fail, one vision call checks for a blocking dialog, the shared grounder locates the described control, and PyAutoGUI clicks it once. This adds no model latency to a successful iteration and cannot loop indefinitely.
 
----
+## 6. Performance
 
-## 7. Trade-offs & Alternatives
+- Successful ReGround: two LLM calls.
+- ScreenSeekeR and Grid Sweep: fallback only.
+- Popup recovery: failure only.
+- Window and save readiness: short polling rather than fixed long sleeps.
+- PyAutoGUI action pause: configurable, normally 0.1 seconds.
+- Every retry count is fixed.
 
-| Approach | Pros | Cons |
-|---|---|---|
-| **This system (Gemini API)** | Simple setup, no GPU needed, generalises to any icon | API latency (~2–3s per call), rate limits, cost |
-| **Local OS-Atlas-7B** | Faster inference once loaded, no API cost | 8GB VRAM required, complex setup |
-| **Template matching** | Fast, deterministic, zero AI cost | Requires exact icon image, breaks with theme changes |
-| **Windows UI Automation (pywinauto)** | Reliable, fast | Not visual — bypasses the grounding challenge entirely |
-| **YOLO / custom CV model** | Fast, cheap at inference | Requires labelled training data per icon type |
+## 7. Failure handling
 
----
+| Failure | Response |
+|---|---|
+| Invalid query or post limit | Exit before desktop control |
+| Grounding failure | Fresh screenshot retry within open limit |
+| Wrong application opens | Close new window and re-ground |
+| Paste mismatch | Refocus and retry once |
+| Save failure | One popup recovery attempt, then cleanup |
+| Close failure | Direct retry, one recovery, then abort |
+| API failure | Log and continue through bounded grounding fallbacks |
 
-## 8. Future Work
+## 8. Verification
 
-- **Multi-icon disambiguation:** If multiple matching icons are on screen, return all and let the user select
-- **Icon size variance:** Test against small/medium/large Windows icon settings
-- **Theme variance:** Light vs dark desktop backgrounds — Gemini handles this natively
-- **Caching:** Cache grounding results per instruction+screenshot hash to skip redundant API calls
-- **Confidence-gated retry:** If confidence < 0.7, automatically trigger a second independent grounding attempt
+Automated tests cover coordinate conversion, ReGround call count, recursive ScreenSeekeR remapping, quadrant remapping, local post limits, fresh re-grounding after launch failure, paste retry, exact Save As path, and exact-handle close.
+
+Manual acceptance proceeds with `POST_LIMIT=1`, then 3, then 10. Required grounding evidence is captured with the target icon in the top-left, centre, and bottom-right areas.
+
+The complete implementation checklist lives in `implementation_plan.md`.

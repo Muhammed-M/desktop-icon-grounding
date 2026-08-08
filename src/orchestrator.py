@@ -1,13 +1,4 @@
-"""
-orchestrator.py — sequential desktop automation loop.
-
-Workflow:
-  1. Loads 10 embedded posts
-  2. For each post: desktop → screenshot → ground icon → launch → type → save → close
-  3. Handles errors per-iteration without crashing the full run
-
-Run: uv run python -m src.orchestrator
-"""
+"""Sequential Notepad automation using the shared desktop grounder."""
 from __future__ import annotations
 
 import json
@@ -15,18 +6,29 @@ import logging
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TypedDict
 
-from .actions import double_click, hotkey, press, replace_text, show_desktop, type_text
-from .annotate import save_annotation
-from .app_state import close_window, focus_window, wait_for_window, wait_for_window_to_close
-from .capture import take_screenshot
-from .config import EVIDENCE_DIR, LOGS_DIR
+from .actions import double_click, hotkey, minimize_all_windows, press, replace_text, type_text
+from .app_state import (
+    close_new_windows,
+    close_window_handle,
+    focus_window_handle,
+    snapshot_window_handles,
+    wait_for_handle_to_close,
+    wait_for_new_window,
+)
+from .config import (
+    ENABLE_LLM_POPUP_RECOVERY,
+    EVIDENCE_DIR,
+    LOGS_DIR,
+    OUTPUT_DIR,
+    POST_LIMIT,
+    WINDOW_TIMEOUT,
+)
 from .data_source import load_posts
-from .grounding import locate_icon
-from .schemas import GroundingResult, Post
+from .desktop_grounding import ground_desktop_icon
+from .popup_recovery import recover_unexpected_popup
+from .schemas import Post
 
-# ── Logging setup ────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -36,13 +38,14 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
-NOTEPAD_ICON_INSTRUCTION = "Notepad desktop icon shortcut"
-DESKTOP_DIR = Path.home() / "Desktop" / "tjm-project"
 NOTEPAD_WINDOW_TITLE = "Notepad"
+OPEN_RETRIES = 2
+FILE_TIMEOUT = 2.0
+CLOSE_TIMEOUT = 2.0
 
 
-def _wait_for_file_created(path: Path, timeout: float = 1.0) -> bool:
-    """Poll briefly until Notepad creates a non-empty output file."""
+def _wait_for_file_created(path: Path, timeout: float = FILE_TIMEOUT) -> bool:
+    """Poll until Notepad creates a non-empty output file."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -55,7 +58,7 @@ def _wait_for_file_created(path: Path, timeout: float = 1.0) -> bool:
 
 
 def _prepare_output_path(path: Path) -> None:
-    """Remove this run's exact output target so Save As cannot ask to overwrite."""
+    """Remove only the current generated target to prevent overwrite dialogs."""
     if not path.exists():
         return
     try:
@@ -65,256 +68,247 @@ def _prepare_output_path(path: Path) -> None:
         raise RuntimeError(f"Could not replace existing output {path}: {exc}") from exc
 
 
-# ── Workflow state ───────────────────────────────────────────────────────────────
-
-class State(TypedDict):
-    posts: list[Post]
-    current_index: int
-    grounding_result: GroundingResult | None
-    errors: list[str]
-    completed: list[int]
-    abort: bool
+def _recover(expected_state: str) -> bool:
+    if not ENABLE_LLM_POPUP_RECOVERY:
+        return False
+    log.warning("[RECOVERY] Deterministic action failed; checking once for a popup")
+    return recover_unexpected_popup(expected_state)
 
 
-# ── Node: load posts ─────────────────────────────────────────────────────────────
-
-def node_load_posts(state: State) -> State:
-    log.info("[DATA] Loading the first 10 local posts")
-    posts = load_posts(limit=10)
-    log.info("[DATA] Ready: %d posts", len(posts))
-    return {**state, "posts": posts}
-
-
-# ── Node: capture and ground icon ────────────────────────────────────────────────
-
-def node_ground_icon(state: State) -> State:
-    post = state["posts"][state["current_index"]]
-    post_number = state["current_index"] + 1
-    started = time.perf_counter()
-    log.info("[POST %d/%d] Capturing desktop screenshot", post_number, len(state["posts"]))
-
-    img = take_screenshot()
-    log.info("[POST %d/%d] Screenshot captured: %dx%d", post_number, len(state["posts"]), *img.size)
-    result = locate_icon(img, NOTEPAD_ICON_INSTRUCTION)
-
-    if result is None:
-        error = f"Post {post.id}: Could not locate Notepad icon"
-        log.error("[GROUND] %s", error)
-        return {**state, "grounding_result": None, "errors": state["errors"] + [error]}
-
-    log.info(
-        "[POST %d/%d] Icon found at (%d, %d) via %s in %.1fs",
-        post_number,
-        len(state["posts"]),
-        result.x,
-        result.y,
-        result.stage,
-        time.perf_counter() - started,
-    )
-
-    # Save annotated evidence screenshot
-    evidence_path = EVIDENCE_DIR / f"post_{post.id}_icon_detected.png"
-    save_annotation(img, result, evidence_path, label=f"Post {post.id} — {result.stage}")
-    log.info("[POST %d/%d] Evidence saved: %s", post_number, len(state["posts"]), evidence_path)
-
-    return {**state, "grounding_result": result}
+def _focus(handle: int) -> bool:
+    """Focus an exact handle with one short retry."""
+    if focus_window_handle(handle):
+        return True
+    time.sleep(0.2)
+    return focus_window_handle(handle)
 
 
-# ── Node: launch Notepad ─────────────────────────────────────────────────────────
+def _ground_and_open_notepad(
+    instruction: str,
+    post: Post,
+    post_number: int,
+    total_posts: int,
+) -> int | None:
+    """Ground from a fresh desktop and return the newly opened Notepad handle."""
+    for attempt in range(OPEN_RETRIES + 1):
+        attempt_number = attempt + 1
+        log.info(
+            "[POST %d/%d] Ground/open attempt %d/%d",
+            post_number,
+            total_posts,
+            attempt_number,
+            OPEN_RETRIES + 1,
+        )
+        evidence_path = EVIDENCE_DIR / f"post_{post.id}_attempt_{attempt_number}.png"
+        result = ground_desktop_icon(
+            instruction,
+            evidence_path=evidence_path,
+            evidence_label=f"Post {post.id} — attempt {attempt_number}",
+        )
+        if result is None:
+            log.warning("[GROUND] Icon not found on attempt %d", attempt_number)
+            continue
 
-def node_launch_notepad(state: State) -> State:
-    result = state["grounding_result"]
-    post = state["posts"][state["current_index"]]
-
-    if result is None:
-        return state  # Will be routed to skip node
-
-    started = time.perf_counter()
-    log.info("[APP] Opening Notepad at (%d, %d)", result.x, result.y)
-    double_click(result.x, result.y)
-
-    launched = wait_for_window(NOTEPAD_WINDOW_TITLE, timeout=4)
-    if not launched:
-        # Retry once
-        log.warning("[APP] Notepad did not open; retrying once")
+        previous_handles = snapshot_window_handles()
+        log.info("[APP] Double-clicking grounded icon at (%d, %d)", result.x, result.y)
         double_click(result.x, result.y)
-        launched = wait_for_window(NOTEPAD_WINDOW_TITLE, timeout=4)
+        handle = wait_for_new_window(
+            previous_handles,
+            NOTEPAD_WINDOW_TITLE,
+            timeout=WINDOW_TIMEOUT,
+        )
+        if handle is not None and _focus(handle):
+            log.info("[APP] Notepad ready | handle=%d", handle)
+            return handle
 
-    if not launched:
-        error = f"Post {post.id}: Notepad failed to launch"
-        log.error("[APP] %s", error)
-        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
+        log.warning("[APP] Grounded click did not produce a usable Notepad window")
+        close_new_windows(previous_handles)
+        time.sleep(0.2)
 
-    focus_window(NOTEPAD_WINDOW_TITLE)
-    log.info("[APP] Notepad ready and focused in %.1fs", time.perf_counter() - started)
-    return state
+    return None
 
 
-# ── Node: type and save content ──────────────────────────────────────────────────
-
-def node_type_and_save(state: State) -> State:
-    post = state["posts"][state["current_index"]]
+def _paste_post(handle: int, post: Post) -> bool:
     content = post.format_content()
-    save_path = DESKTOP_DIR / post.filename()
+    if not _focus(handle):
+        log.error("[EDIT] Could not focus Notepad | handle=%d", handle)
+        return False
+
+    log.info("[EDIT] Pasting and verifying post %d (%d characters)", post.id, len(content))
+    if replace_text(content):
+        log.info("[EDIT] Paste verified for post %d", post.id)
+        return True
+
+    log.warning("[EDIT] Paste verification failed; retrying once")
+    if _focus(handle) and replace_text(content):
+        log.info("[EDIT] Paste verified on retry")
+        return True
+
+    log.error("[EDIT] Could not verify pasted content for post %d", post.id)
+    return False
+
+
+def _save_post(handle: int, post: Post) -> bool:
+    path = OUTPUT_DIR / post.filename()
     try:
-        _prepare_output_path(save_path)
+        _prepare_output_path(path)
     except RuntimeError as exc:
         log.error("[SAVE] %s", exc)
-        return {**state, "errors": state["errors"] + [str(exc)], "grounding_result": None}
-    started = time.perf_counter()
+        return False
 
-    log.info("[EDIT] Post %d: pasting and verifying %d characters", post.id, len(content))
-    paste_started = time.perf_counter()
-    pasted = replace_text(content)
-    if not pasted:
-        log.warning("[EDIT] Post %d: paste check failed; focusing and retrying once", post.id)
-        focus_window(NOTEPAD_WINDOW_TITLE)
-        pasted = replace_text(content)
-    if not pasted:
-        error = f"Post {post.id}: Could not verify pasted content"
-        log.error("[EDIT] %s", error)
-        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
-    log.info("[EDIT] Post %d: paste verified in %.1fs", post.id, time.perf_counter() - paste_started)
+    log.info("[SAVE] Opening Save As for post %d", post.id)
+    dialog_handle = None
+    for attempt in range(2):
+        if not _focus(handle):
+            log.error("[SAVE] Could not focus Notepad before Save As")
+            return False
+        previous_handles = snapshot_window_handles()
+        hotkey("ctrl", "shift", "s")
+        dialog_handle = wait_for_new_window(
+            previous_handles,
+            "Save As",
+            timeout=WINDOW_TIMEOUT,
+        )
+        if dialog_handle is not None:
+            break
+        log.warning("[SAVE] Save As did not open%s", "; retrying once" if attempt == 0 else "")
 
-    log.info("[SAVE] Post %d: opening Save As", post.id)
-    hotkey("ctrl", "shift", "s")
-    if not wait_for_window("Save As", timeout=3):
-        error = f"Post {post.id}: Save As dialog did not open"
-        log.error("[SAVE] %s", error)
-        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
-    focus_window("Save As")
+    if dialog_handle is None and _recover("The Notepad Save As dialog should be open"):
+        if _focus(handle):
+            previous_handles = snapshot_window_handles()
+            hotkey("ctrl", "shift", "s")
+            dialog_handle = wait_for_new_window(
+                previous_handles,
+                "Save As",
+                timeout=WINDOW_TIMEOUT,
+            )
+    if dialog_handle is None:
+        log.error("[SAVE] Save As dialog did not open")
+        return False
 
-    log.info("[SAVE] Post %d: entering path %s", post.id, save_path)
+    if not _focus(dialog_handle):
+        log.error("[SAVE] Could not focus Save As dialog")
+        return False
+
+    log.info("[SAVE] Entering path: %s", path)
     hotkey("ctrl", "a")
-    type_text(str(save_path))
+    type_text(str(path))
     press("enter")
 
-    saved = _wait_for_file_created(save_path)
-
-    if not saved:
-        error = f"Post {post.id}: Could not confirm saved file {save_path}"
-        log.error("[SAVE] %s", error)
-        return {**state, "errors": state["errors"] + [error], "grounding_result": None}
-
-    wait_for_window_to_close("Save As", timeout=1)
-    log.info("[SAVE] Post %d saved in %.1fs: %s", post.id, time.perf_counter() - started, save_path)
-    return state
-
-
-# ── Node: close Notepad ──────────────────────────────────────────────────────────
-
-def node_close_notepad(state: State) -> State:
-    post = state["posts"][state["current_index"]]
-    log.info("[APP] Closing Notepad for post %d", post.id)
-
-    if state["grounding_result"] is None:
-        press("esc")
-    close_window(NOTEPAD_WINDOW_TITLE)
-
-    if state["grounding_result"] is None:
-        time.sleep(0.3)
-        press("right")
+    saved = _wait_for_file_created(path)
+    if not saved and _focus(dialog_handle):
+        log.warning("[SAVE] File not detected; pressing Save once more")
         press("enter")
+        saved = _wait_for_file_created(path)
+    if not saved and _recover(f"Post {post.id} should be saved to {path}"):
+        saved = _wait_for_file_created(path)
+    if not saved:
+        log.error("[SAVE] File was not created: %s", path)
+        return False
 
-    closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE, timeout=1.5)
-    if not closed:
-        log.warning("[APP] Notepad still open; sending one more direct close request")
-        press("esc")
-        close_window(NOTEPAD_WINDOW_TITLE)
-        if state["grounding_result"] is None:
-            time.sleep(0.3)
-            press("right")
-            press("enter")
-        closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE, timeout=1.5)
-
-    if not closed:
-        error = f"Post {post.id}: Notepad did not close"
-        log.error("[APP] %s", error)
-        state = {
-            **state,
-            "errors": state["errors"] + [error],
-            "grounding_result": None,
-            "abort": True,
-        }
-
-    log.info("[DESKTOP] Pressing Win+D before the next post")
-    show_desktop()
-    time.sleep(0.3)
-    return state
+    dialog_closed = wait_for_handle_to_close(dialog_handle, timeout=1.0)
+    if not dialog_closed and _focus(dialog_handle):
+        log.warning("[SAVE] Save As still open; pressing Save once more")
+        press("enter")
+        dialog_closed = wait_for_handle_to_close(dialog_handle, timeout=1.0)
+    if not dialog_closed and _recover("The Save As dialog should be closed after saving"):
+        dialog_closed = wait_for_handle_to_close(dialog_handle, timeout=1.0)
+    if not dialog_closed:
+        log.error("[SAVE] Save As dialog remained open")
+        return False
+    log.info("[SAVE] Post %d saved: %s", post.id, path)
+    return True
 
 
-# ── Node: mark complete / advance ────────────────────────────────────────────────
+def _close_notepad(handle: int) -> bool:
+    """Close the exact Notepad window with one direct retry and one recovery."""
+    log.info("[APP] Closing Notepad | handle=%d", handle)
+    for _ in range(2):
+        close_window_handle(handle)
+        if wait_for_handle_to_close(handle, timeout=CLOSE_TIMEOUT):
+            return True
 
-def node_advance(state: State) -> State:
-    post = state["posts"][state["current_index"]]
-    completed = state["completed"] + [post.id]
-    log.info("[POST] Completed post %d | progress=%d/%d", post.id, len(completed), len(state["posts"]))
-    return {**state, "completed": completed, "current_index": state["current_index"] + 1}
+    if _recover("Notepad should be closed with no blocking dialog"):
+        close_window_handle(handle)
+        if wait_for_handle_to_close(handle, timeout=CLOSE_TIMEOUT):
+            return True
+
+    log.error("[APP] Notepad could not be closed safely | handle=%d", handle)
+    return False
 
 
-# ── Node: skip failed iteration ──────────────────────────────────────────────────
+def _write_summary(
+    requested_posts: int,
+    completed: list[int],
+    skipped: list[int],
+    errors: list[str],
+    duration: float,
+) -> Path:
+    summary_path = LOGS_DIR / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    summary_path.write_text(
+        json.dumps(
+            {
+                "requested_posts": requested_posts,
+                "completed": completed,
+                "skipped": skipped,
+                "errors": errors,
+                "duration_seconds": round(duration, 1),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return summary_path
 
-def node_skip(state: State) -> State:
-    post = state["posts"][state["current_index"]]
-    log.warning("[POST] Skipping post %d because an operation failed", post.id)
-    return {**state, "current_index": state["current_index"] + 1}
 
+def run(instruction: str) -> None:
+    """Run the configured local posts through the complete Notepad workflow."""
+    instruction = instruction.strip()
+    if not instruction:
+        raise ValueError("A Notepad desktop icon instruction is required")
 
-# ── Entry point ──────────────────────────────────────────────────────────────────
-
-def main() -> None:
-    DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
-    log.info("[SETUP] Output directory ready: %s", DESKTOP_DIR)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    posts = load_posts(POST_LIMIT)
 
-    run_started = time.perf_counter()
-    log.info("[RUN] Full automation started: 10 posts will be created")
-    log.info("[DESKTOP] Pressing Win+D before the first screenshot")
-    show_desktop()
-    time.sleep(0.3)
+    completed: list[int] = []
+    skipped: list[int] = []
+    errors: list[str] = []
+    started = time.perf_counter()
+    log.info("[SETUP] Output directory: %s", OUTPUT_DIR)
+    log.info("[RUN] Starting %d posts | target=%s", len(posts), instruction)
 
-    state: State = {
-        "posts": [],
-        "current_index": 0,
-        "grounding_result": None,
-        "errors": [],
-        "completed": [],
-        "abort": False,
-    }
-    state = node_load_posts(state)
-
-    while state["current_index"] < len(state["posts"]):
-        state = node_ground_icon(state)
-        if state["grounding_result"] is None:
-            state = node_skip(state)
+    for post_number, post in enumerate(posts, start=1):
+        log.info("[POST %d/%d] Starting post ID %d", post_number, len(posts), post.id)
+        handle = _ground_and_open_notepad(instruction, post, post_number, len(posts))
+        if handle is None:
+            error = f"Post {post.id}: Notepad did not open after {OPEN_RETRIES + 1} attempts"
+            errors.append(error)
+            skipped.append(post.id)
+            log.error("[POST] %s", error)
+            minimize_all_windows()
             continue
 
-        state = node_launch_notepad(state)
-        if state["grounding_result"] is None:
-            state = node_skip(state)
-            continue
+        successful = _paste_post(handle, post) and _save_post(handle, post)
+        closed = _close_notepad(handle)
+        minimize_all_windows()
 
-        state = node_type_and_save(state)
-        state = node_close_notepad(state)
-        if state["abort"]:
-            log.error("[RUN] Stopping because Notepad could not be closed safely")
+        if not closed:
+            errors.append(f"Post {post.id}: Notepad could not be closed")
+            skipped.append(post.id)
+            log.error("[RUN] Aborting because cleanup failed")
             break
-        state = node_advance(state) if state["grounding_result"] else node_skip(state)
 
-    log.info("[RUN] Finished in %.1fs", time.perf_counter() - run_started)
-    log.info("[RUN] Completed posts: %s", state["completed"])
-    if state["errors"]:
-        log.warning("[RUN] Errors:\n%s", "\n".join(state["errors"]))
+        if successful:
+            completed.append(post.id)
+            log.info("[POST %d/%d] Completed post ID %d", post_number, len(posts), post.id)
+        else:
+            errors.append(f"Post {post.id}: paste or save failed")
+            skipped.append(post.id)
+            log.error("[POST %d/%d] Skipped post ID %d", post_number, len(posts), post.id)
 
-    # Save run summary
-    summary_path = LOGS_DIR / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    summary_path.write_text(json.dumps({
-        "completed": state["completed"],
-        "errors": state["errors"],
-    }, indent=2))
+    duration = time.perf_counter() - started
+    summary_path = _write_summary(len(posts), completed, skipped, errors, duration)
+    log.info("[RUN] Finished in %.1fs | completed=%s | skipped=%s", duration, completed, skipped)
     log.info("[RUN] Summary saved: %s", summary_path)
-
-
-if __name__ == "__main__":
-    main()

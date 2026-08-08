@@ -54,10 +54,16 @@ class BoundingBox(BaseModel):
 
 class PixelBox(BaseModel):
     """Absolute pixel bounding box for a specific image resolution."""
-    x1: int
-    y1: int
-    x2: int
-    y2: int
+    x1: int = Field(..., ge=0)
+    y1: int = Field(..., ge=0)
+    x2: int = Field(..., ge=0)
+    y2: int = Field(..., ge=0)
+
+    @model_validator(mode="after")
+    def check_ordering(self) -> "PixelBox":
+        if self.x1 >= self.x2 or self.y1 >= self.y2:
+            raise ValueError("x1 < x2 and y1 < y2 required")
+        return self
 
     def center(self) -> tuple[int, int]:
         return ((self.x1 + self.x2) // 2, (self.y1 + self.y2) // 2)
@@ -100,7 +106,7 @@ class GroundingResult(BaseModel):
     x: int = Field(..., description="Absolute pixel x (click target)")
     y: int = Field(..., description="Absolute pixel y (click target)")
     box: PixelBox = Field(..., description="Full bounding box in screen pixels")
-    stage: Literal["reground", "screenSeeker", "grid_sweep"]
+    stage: Literal["reground", "screen_seeker", "grid_sweep"]
     confidence: float = Field(..., ge=0.0, le=1.0)
     depth: int = Field(0, description="Recursion depth where target was found")
 
@@ -109,13 +115,13 @@ class PlannerCandidate(BaseModel):
     """A single region candidate returned by the Planner step."""
     description: str          # human-readable area description
     box: PixelBox             # resolved pixel box (may be approximate)
-    score: float = 0.0        # centrality score, filled in after scoring
+    score: float = Field(0.0, ge=0.0)
 
 
 # ── API / Data ──────────────────────────────────────────────────────────────────
 
 class Post(BaseModel):
-    """A JSONPlaceholder blog post."""
+    """A validated blog post from the embedded local data."""
     id: int
     title: str
     body: str

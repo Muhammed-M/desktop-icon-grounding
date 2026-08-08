@@ -1,11 +1,8 @@
-"""
-app_state.py — window polling helpers.
-Avoids brittle time.sleep() calls by actively polling for window state.
-"""
+"""Small Windows window-discovery and exact-handle helpers."""
 from __future__ import annotations
 
-import time
 import logging
+import time
 
 import pygetwindow as gw
 
@@ -14,82 +11,114 @@ from .config import WINDOW_TIMEOUT
 log = logging.getLogger(__name__)
 
 
-def wait_for_window(title_substring: str, timeout: int | None = None) -> bool:
-    """
-    Poll until a window whose title contains `title_substring` appears.
+def _handle(window) -> int:
+    return int(window._hWnd)
 
-    Returns True if found, False if timeout is reached.
-    """
-    timeout = timeout or WINDOW_TIMEOUT
-    deadline = time.time() + timeout
+
+def _all_windows():
+    return list(gw.getAllWindows())
+
+
+def _window_by_handle(handle: int):
+    return next((window for window in _all_windows() if _handle(window) == handle), None)
+
+
+def snapshot_window_handles() -> set[int]:
+    """Return the current top-level window handles."""
+    return {_handle(window) for window in _all_windows()}
+
+
+def wait_for_new_window(
+    previous_handles: set[int],
+    expected_title: str,
+    timeout: float | None = None,
+) -> int | None:
+    """Wait for a newly created window matching `expected_title`."""
+    deadline = time.time() + (timeout or WINDOW_TIMEOUT)
     while time.time() < deadline:
-        windows = gw.getWindowsWithTitle(title_substring)
-        if windows:
-            log.info("[WINDOW] '%s' detected", title_substring)
-            return True
-        time.sleep(0.3)
-    log.warning("[WINDOW] Timed out waiting for '%s'", title_substring)
-    return False
-
-
-def wait_for_window_to_close(title_substring: str, timeout: float = 2.0) -> bool:
-    """Poll until no window title contains `title_substring`."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not gw.getWindowsWithTitle(title_substring):
-            log.info("[WINDOW] '%s' closed", title_substring)
-            return True
+        for window in _all_windows():
+            handle = _handle(window)
+            if handle not in previous_handles and expected_title.lower() in window.title.lower():
+                log.info("[APP] New window confirmed: %s | handle=%d", window.title, handle)
+                return handle
         time.sleep(0.2)
-    remaining = [window.title for window in gw.getWindowsWithTitle(title_substring)]
-    log.warning("[WINDOW] '%s' still open: %s", title_substring, remaining)
-    return False
+
+    new_titles = [
+        window.title or "<untitled>" for window in _all_windows()
+        if _handle(window) not in previous_handles
+    ]
+    log.warning(
+        "[APP] No new '%s' window appeared; new windows=%s",
+        expected_title,
+        new_titles,
+    )
+    return None
 
 
-def focus_window(title_substring: str) -> bool:
-    """Restore and focus the most recently found matching window."""
-    windows = gw.getWindowsWithTitle(title_substring)
-    if not windows:
+def focus_window_handle(handle: int) -> bool:
+    """Restore and focus one exact window, then verify foreground ownership."""
+    window = _window_by_handle(handle)
+    if window is None:
+        log.warning("[APP] Cannot focus missing handle=%d", handle)
         return False
 
-
-def close_window(title_substring: str) -> bool:
-    """Send a close request directly to the largest matching window."""
-    windows = gw.getWindowsWithTitle(title_substring)
-    if not windows:
-        log.info("[WINDOW] '%s' is already closed", title_substring)
-        return True
-
-    window = max(windows, key=lambda item: item.width * item.height)
     try:
-        log.info("[WINDOW] Closing '%s' directly", window.title)
-        window.close()
-        return True
-    except Exception as exc:
-        log.warning("[WINDOW] Could not close '%s': %s", window.title, exc)
-        return False
-
-    window = windows[-1]
-    try:
+        active = gw.getActiveWindow()
+        if active is not None and _handle(active) == handle:
+            return True
         if window.isMinimized:
             window.restore()
         window.activate()
         time.sleep(0.2)
         active = gw.getActiveWindow()
-        focused = active is not None and active._hWnd == window._hWnd
+        focused = active is not None and _handle(active) == handle
         if not focused:
-            log.warning("[WINDOW] Windows did not give focus to '%s'", window.title)
+            log.warning("[APP] Windows did not focus handle=%d", handle)
         return focused
     except Exception as exc:
-        log.warning("[WINDOW] Could not focus '%s': %s", title_substring, exc)
+        log.warning("[APP] Could not focus handle=%d: %s", handle, exc)
         return False
 
 
-def window_exists(title_substring: str) -> bool:
-    """Non-blocking check: is a window with this title currently open?"""
-    return bool(gw.getWindowsWithTitle(title_substring))
+def close_window_handle(handle: int) -> bool:
+    """Send WM_CLOSE to one exact window without relying on keyboard focus."""
+    window = _window_by_handle(handle)
+    if window is None:
+        return True
+    try:
+        log.info("[APP] Closing window directly: %s | handle=%d", window.title, handle)
+        window.close()
+        return True
+    except Exception as exc:
+        log.warning("[APP] Could not close handle=%d: %s", handle, exc)
+        return False
 
 
-def get_window(title_substring: str):
-    """Return the first matching window object, or None."""
-    windows = gw.getWindowsWithTitle(title_substring)
-    return windows[0] if windows else None
+def wait_for_handle_to_close(handle: int, timeout: float = 2.0) -> bool:
+    """Poll until one exact window handle disappears."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _window_by_handle(handle) is None:
+            log.info("[APP] Window closed | handle=%d", handle)
+            return True
+        time.sleep(0.15)
+    window = _window_by_handle(handle)
+    log.warning(
+        "[APP] Window still open | handle=%d | title=%s",
+        handle,
+        window.title if window else "unknown",
+    )
+    return False
+
+
+def close_new_windows(previous_handles: set[int]) -> None:
+    """Close windows created after a failed icon click."""
+    for window in _all_windows():
+        handle = _handle(window)
+        if handle in previous_handles or not window.title:
+            continue
+        try:
+            log.warning("[APP] Closing unexpected new window: %s", window.title)
+            window.close()
+        except Exception as exc:
+            log.warning("[APP] Could not close unexpected window: %s", exc)

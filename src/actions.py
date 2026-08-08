@@ -6,12 +6,17 @@ Clipboard method is the default for text to handle special characters.
 """
 from __future__ import annotations
 
+import logging
 import time
 
 import pyautogui
 import pyperclip
 
 from .config import ACTION_PAUSE, TYPE_METHOD
+
+log = logging.getLogger(__name__)
+MINIMIZE_PRESSES = 2
+MINIMIZE_DELAY = 0.15
 
 # Global pyautogui pause between actions
 pyautogui.PAUSE = ACTION_PAUSE
@@ -35,9 +40,12 @@ def hotkey(*keys: str) -> None:
     pyautogui.hotkey(*keys)
 
 
-def show_desktop() -> None:
-    """Show the Windows desktop using Win+M."""
-    hotkey("win", "m")
+def minimize_all_windows() -> None:
+    """Minimize all windows with two idempotent Win+M presses."""
+    for _ in range(MINIMIZE_PRESSES):
+        hotkey("win", "m")
+        time.sleep(MINIMIZE_DELAY)
+    log.info("[DESKTOP] Win+M complete (%d presses)", MINIMIZE_PRESSES)
 
 
 def press(key: str) -> None:

@@ -1,33 +1,18 @@
-"""
-test_grounding.py — standalone icon detection test.
+"""Standalone generic desktop-icon grounding test.
 
 Usage:
-    uv run python test_grounding.py "Notepad desktop icon"
-    uv run python test_grounding.py "Chrome browser icon"
-    uv run python test_grounding.py "Recycle Bin"
-
-Give the script any natural-language prompt and it will:
-  1. Take a screenshot of your current desktop
-  2. Run the full grounding pipeline (Stage 1 → 2 → 3)
-  3. Print the detected coordinates
-  4. Save an annotated screenshot to evidence/test_<timestamp>.png
-
-No Notepad-specific logic — works for any desktop icon or button.
+    uv run python test_grounding.py "Recycle Bin desktop icon"
 """
 from __future__ import annotations
 
-import sys
 import logging
+import sys
+import time
 from datetime import datetime
-from pathlib import Path
 
-# Ensure src/ is on the path when running from project root
-sys.path.insert(0, str(Path(__file__).parent))
-
-from src.capture import take_screenshot
-from src.grounding import locate_icon
-from src.annotate import save_annotation
+from src.actions import right_click
 from src.config import EVIDENCE_DIR
+from src.desktop_grounding import ground_desktop_icon
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,38 +26,35 @@ log = logging.getLogger("test_grounding")
 
 def main() -> None:
     if len(sys.argv) < 2:
-        print("Usage: uv run python test_grounding.py \"<instruction>\"")
-        print('Example: uv run python test_grounding.py "Notepad desktop icon"')
-        sys.exit(1)
+        print('Usage: uv run python test_grounding.py "<desktop icon instruction>"')
+        raise SystemExit(1)
 
-    instruction = " ".join(sys.argv[1:])
-    log.info("[TEST] Grounding-only test; no posts will be created")
-    log.info("[TEST] Target: %s", instruction)
-    log.info("[TEST] Capturing screenshot")
+    instruction = " ".join(sys.argv[1:]).strip()
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    evidence_path = EVIDENCE_DIR / f"test_{timestamp}.png"
+    started = time.perf_counter()
 
-    img = take_screenshot()
-    log.info("[TEST] Screenshot captured: %dx%d", img.width, img.height)
-    result = locate_icon(img, instruction)
-
+    log.info("[TEST] Grounding-only run | target=%s", instruction)
+    result = ground_desktop_icon(
+        instruction,
+        evidence_path=evidence_path,
+        evidence_label=instruction,
+    )
     if result is None:
         log.error("[TEST] Target not found after all three stages")
-        sys.exit(1)
+        raise SystemExit(1)
 
     log.info(
-        "[TEST] Found at (%d, %d) | stage=%s | confidence=%.2f | box=%s",
+        "[TEST] Found at (%d, %d) | stage=%s | depth=%d | box=%s | duration=%.1fs",
         result.x,
         result.y,
         result.stage,
-        result.confidence,
+        result.depth,
         result.box.model_dump(),
+        time.perf_counter() - started,
     )
-
-    # Save annotated screenshot
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%H%M%S")
-    out_path = EVIDENCE_DIR / f"test_{timestamp}.png"
-    save_annotation(img, result, out_path, label=instruction)
-    log.info("[TEST] Evidence saved: %s", out_path)
+    log.info("[TEST] Right-clicking detected location")
+    right_click(result.x, result.y)
 
 
 if __name__ == "__main__":

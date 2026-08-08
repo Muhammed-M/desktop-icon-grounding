@@ -19,17 +19,31 @@ import time
 from PIL import Image
 
 from .config import CROP_SIZE, DILATION_PX, NMS_IOU_THRESHOLD
-from .llm import invoke_with_image, planner_llm
+from .llm import grounder_llm, invoke_with_image, planner_llm
 from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate
 
 log = logging.getLogger(__name__)
-MAX_STAGE2_CANDIDATES = 3
+MAX_SCREEN_SEEKER_CANDIDATES = 3
+MAX_SCREEN_SEEKER_DEPTH = 2
+DIRECT_GROUNDING_SIZE = 1280
 
 # ── Helpers ─────────────────────────────────────────────────────────────────────
 
 
 def _crop(img: Image.Image, box: PixelBox) -> Image.Image:
     return img.crop((box.x1, box.y1, box.x2, box.y2))
+
+
+def _parse_json(raw: str) -> dict:
+    """Parse the first JSON object from a model response."""
+    cleaned = re.sub(r"```(?:json)?|```", "", raw).strip()
+    start = cleaned.find("{")
+    if start < 0:
+        raise ValueError("Model response did not contain a JSON object")
+    value, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+    if not isinstance(value, dict):
+        raise ValueError("Model response JSON must be an object")
+    return value
 
 
 def _remap_to_global(relative_box: PixelBox, crop_box: PixelBox) -> PixelBox:
@@ -82,11 +96,8 @@ def ground_region(
 
     img_w, img_h = img.size
     try:
-        raw = invoke_with_image(planner_llm, prompt, img, role).strip()
-
-        # Strip markdown fences if present
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        data = json.loads(raw)
+        raw = invoke_with_image(grounder_llm, prompt, img, role)
+        data = _parse_json(raw)
 
         if not data.get("found", False):
             return None
@@ -101,7 +112,11 @@ def ground_region(
 
 # ── Role 2: Planner ─────────────────────────────────────────────────────────────
 
-def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
+def planner_infer(
+    img: Image.Image,
+    instruction: str,
+    role: str = "Stage 2 Planner",
+) -> list[PlannerCandidate]:
     """
     Ask Gemini to reason about where `instruction` likely appears.
     Returns a list of candidate regions (with approximate bounding boxes).
@@ -109,7 +124,7 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
     prompt = (
         f"You are a desktop UI layout analyst.\n"
         f"I need to find this element: '{instruction}'\n\n"
-        f"Identify up to 4 screen regions where it might be located.\n"
+        f"Identify up to {MAX_SCREEN_SEEKER_CANDIDATES} screen regions where it might be located.\n"
         f"For each region, provide a bounding box estimate.\n\n"
         f"Return ONLY valid JSON:\n"
         f'{{"candidates": [\n'
@@ -122,9 +137,8 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
 
     img_w, img_h = img.size
     try:
-        raw = invoke_with_image(planner_llm, prompt, img, "Stage 2 Planner").strip()
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        data = json.loads(raw)
+        raw = invoke_with_image(planner_llm, prompt, img, role)
+        data = _parse_json(raw)
 
         candidates: list[PlannerCandidate] = []
         for item in data.get("candidates", []):
@@ -139,7 +153,7 @@ def planner_infer(img: Image.Image, instruction: str) -> list[PlannerCandidate]:
                 continue
 
         log.info("[GROUND] Stage 2 Planner returned %d candidate(s)", len(candidates))
-        return candidates
+        return candidates[:MAX_SCREEN_SEEKER_CANDIDATES]
 
     except Exception as e:
         log.warning("[GROUND] Stage 2 Planner failed: %s", e)
@@ -225,59 +239,87 @@ def _stage1_reground(img: Image.Image, instruction: str) -> GroundingResult | No
 
 # ── Stage 2: bounded ScreenSeekeR fallback ──────────────────────────────────────
 
-def _stage2_screen_seeker(img: Image.Image, instruction: str) -> GroundingResult | None:
-    """Search a bounded set of planner-proposed regions using scoring and NMS."""
+def _screen_seeker_search(
+    img: Image.Image,
+    instruction: str,
+    viewport: PixelBox,
+    depth: int,
+) -> tuple[PixelBox, int] | None:
+    """Recursively narrow planner candidates within strict depth and count limits."""
     img_w, img_h = img.size
-    started = time.perf_counter()
-    log.info("[GROUND] Stage 2/3 ScreenSeekeR started")
+    if depth >= MAX_SCREEN_SEEKER_DEPTH or max(img.size) <= DIRECT_GROUNDING_SIZE:
+        box = ground_region(img, instruction, f"Stage 2 Direct Grounder (depth {depth})")
+        return (_remap_to_global(box, viewport), depth) if box is not None else None
 
-    candidates = planner_infer(img, instruction)[:MAX_STAGE2_CANDIDATES]
+    candidates = planner_infer(img, instruction, f"Stage 2 Planner (depth {depth})")
     if not candidates:
-        log.info("[GROUND] Stage 2 failed: Planner returned no candidates")
         return None
 
     grounded: list[tuple[PlannerCandidate, PixelBox]] = []
     for index, candidate in enumerate(candidates, start=1):
         patch = candidate.box.dilate(DILATION_PX, img_w, img_h)
         log.info(
-            "[GROUND] Stage 2 candidate %d/%d: %s",
+            "[GROUND] Stage 2 depth %d candidate %d/%d: %s",
+            depth,
             index,
             len(candidates),
             candidate.description,
         )
-        vote_box = ground_region(
+        vote = ground_region(
             _crop(img, patch),
             instruction,
-            f"Stage 2 Grounder ({index}/{len(candidates)})",
+            f"Stage 2 Candidate Grounder ({index}/{len(candidates)})",
         )
-        if vote_box is not None:
-            grounded.append((candidate, _remap_to_global(vote_box, patch)))
+        if vote is not None:
+            grounded.append((candidate, _remap_to_global(vote, patch)))
 
     if not grounded:
-        log.info("[GROUND] Stage 2 failed: Grounder found nothing in all candidates")
         return None
 
-    votes = [box for _, box in grounded]
-    ranked = _nms(_score_candidates([candidate for candidate, _ in grounded], votes),
-                  NMS_IOU_THRESHOLD)
+    votes = [vote for _, vote in grounded]
+    scored = _score_candidates([candidate for candidate, _ in grounded], votes)
+    ranked = _nms(scored, NMS_IOU_THRESHOLD)
 
-    best = ranked[0]
-    box = next(box for source, box in grounded if source is best)
-    gx, gy = box.center()
+    for candidate in ranked:
+        search_box = candidate.box.dilate(DILATION_PX, img_w, img_h)
+        child_viewport = _remap_to_global(search_box, viewport)
+        result = _screen_seeker_search(
+            _crop(img, search_box),
+            instruction,
+            child_viewport,
+            depth + 1,
+        )
+        if result is not None:
+            return result
+    return None
+
+
+def _stage2_screen_seeker(img: Image.Image, instruction: str) -> GroundingResult | None:
+    """Run bounded recursive ScreenSeekeR and return full-screen coordinates."""
+    started = time.perf_counter()
+    log.info("[GROUND] Stage 2/3 ScreenSeekeR started")
+    viewport = PixelBox(x1=0, y1=0, x2=img.width, y2=img.height)
+    found = _screen_seeker_search(img, instruction, viewport, depth=0)
+    if found is None:
+        log.info("[GROUND] Stage 2 failed: bounded search found no target")
+        return None
+
+    box, depth = found
+    x, y = box.center()
     log.info(
-        "[GROUND] Stage 2 succeeded at (%d, %d), score=%.2f in %.1fs",
-        gx,
-        gy,
-        best.score,
+        "[GROUND] Stage 2 succeeded at (%d, %d), depth=%d in %.1fs",
+        x,
+        y,
+        depth,
         time.perf_counter() - started,
     )
     return GroundingResult(
-        x=gx,
-        y=gy,
+        x=x,
+        y=y,
         box=box,
-        stage="screenSeeker",
+        stage="screen_seeker",
         confidence=0.7,
-        depth=1,
+        depth=depth,
     )
 
 
