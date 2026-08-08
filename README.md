@@ -7,10 +7,10 @@ Based on ReGround and ScreenSeekeR from the [ScreenSpot-Pro paper](https://arxiv
 ## Grounding flow
 
 1. **ReGround:** rough full-screen ground → centred crop → precise re-ground.
-2. **ScreenSeekeR:** bounded planner search with centrality scoring, NMS, up to three candidates, and depth two.
+2. **ScreenSeekeR:** text-only planning, region-description grounding, dynamic recursive crops, and final result checking.
 3. **Grid Sweep:** final four-quadrant fallback.
 
-The normal ReGround path uses two LLM calls. A separate validator LLM is not used. In the Notepad task, Windows confirms whether the expected application actually opened.
+The normal ReGround path uses two Grounder calls without validation. ScreenSeekeR uses the Planner to check only its terminal grounding result. In the Notepad task, Windows also confirms whether the expected application actually opened.
 
 ## Setup
 

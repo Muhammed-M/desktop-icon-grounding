@@ -1,9 +1,10 @@
 """
 grounding.py — the core visual grounding pipeline.
 
-Two Gemini-powered operations:
-  1. planner_infer()   → spatial reasoning, returns candidate regions
-  2. ground_region()   → returns a bounding box from a (possibly cropped) image
+Three Gemini-powered operations:
+  1. planner_infer()       → text-only UI region references
+  2. ground_region()       → one reusable description-to-box Grounder
+  3. validate_grounding()  → terminal ScreenSeekeR result checking
 
 Orchestration:
   locate_icon()        → runs Stage 1 → Stage 2 → Stage 3 with automatic fallback
@@ -16,7 +17,7 @@ import math
 import re
 import time
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .config import (
     CROP_SIZE,
@@ -25,11 +26,22 @@ from .config import (
     SCREEN_SEEKER_MAX_DEPTH,
 )
 from .llm import grounder_llm, invoke_with_image, planner_llm
-from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate
+from .schemas import (
+    BoundingBox,
+    GroundingResult,
+    GroundingValidation,
+    PixelBox,
+    PlannerCandidate,
+    PlannerReference,
+)
 
 log = logging.getLogger(__name__)
-MAX_SCREEN_SEEKER_CANDIDATES = 3
+MAX_SCREEN_SEEKER_REFERENCES = 6
 DIRECT_GROUNDING_SIZE = 1280
+PLANNER_TAG_PATTERN = re.compile(
+    r"<(element|area|neighbor)>\s*(.*?)\s*</\1>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
 # ── Helpers ─────────────────────────────────────────────────────────────────────
 
@@ -120,48 +132,89 @@ def planner_infer(
     img: Image.Image,
     instruction: str,
     role: str = "Stage 2 Planner",
-) -> list[PlannerCandidate]:
-    """
-    Ask Gemini to reason about where `instruction` likely appears.
-    Returns a list of candidate regions (with approximate bounding boxes).
-    """
+) -> list[PlannerReference]:
+    """Ask the Planner for text-only UI references, never coordinates."""
     prompt = (
-        f"You are a desktop UI layout analyst.\n"
-        f"I need to find this element: '{instruction}'\n\n"
-        f"Identify up to {MAX_SCREEN_SEEKER_CANDIDATES} screen regions where it might be located.\n"
-        f"For each region, provide a bounding box estimate.\n\n"
-        f"Return ONLY valid JSON:\n"
-        f'{{"candidates": [\n'
-        f'  {{"description": "region description", "box_2d": [y_min, x_min, y_max, x_max]}},\n'
-        f'  ...\n'
-        f']}}\n\n'
-        f"Coordinates are integers 0–1000 (0=top/left, 1000=bottom/right).\n"
-        f"Order candidates from most to least likely."
+        "You are an expert at understanding graphical user interfaces.\n"
+        "Identify where the requested UI target is most likely to appear in this screenshot. "
+        "Describe likely regions and nearby visual anchors using text only. Never output coordinates.\n\n"
+        "Order references from most to least useful. Make each reference specific, visible, "
+        "and unambiguous; do not use vague descriptions such as 'window' or 'other icons'.\n"
+        "Wrap exact UI items in <element>...</element>, multi-item regions in "
+        "<area>...</area>, and nearby anchors in <neighbor>...</neighbor>.\n"
+        "If the target is not present, return exactly: No target\n\n"
+        "Example style:\n"
+        "The target <element>example icon</element> is likely in the <area>upper-left desktop shortcut grid</area>, "
+        "near the <neighbor>Recycle Bin shortcut</neighbor>.\n\n"
+        f"Instruction: {instruction}"
     )
 
-    img_w, img_h = img.size
     try:
         raw = invoke_with_image(planner_llm, prompt, img, role)
-        data = _parse_json(raw)
+        if "no target" in raw.lower():
+            log.info("[GROUND] Stage 2 Planner reported no target")
+            return []
 
-        candidates: list[PlannerCandidate] = []
-        for item in data.get("candidates", []):
-            try:
-                bbox = BoundingBox.from_gemini(item["box_2d"])
-                pixel_box = bbox.to_pixel(img_w, img_h)
-                candidates.append(PlannerCandidate(
-                    description=item["description"],
-                    box=pixel_box,
-                ))
-            except Exception:
+        references: list[PlannerReference] = []
+        seen: set[tuple[str, str]] = set()
+        for kind, description in PLANNER_TAG_PATTERN.findall(raw):
+            clean_description = " ".join(description.split()).strip()
+            key = (kind.lower(), clean_description.lower())
+            if not clean_description or key in seen:
                 continue
+            seen.add(key)
+            references.append(
+                PlannerReference(kind=kind.lower(), description=clean_description)
+            )
+            if len(references) >= MAX_SCREEN_SEEKER_REFERENCES:
+                break
 
-        log.info("[GROUND] Stage 2 Planner returned %d candidate(s)", len(candidates))
-        return candidates[:MAX_SCREEN_SEEKER_CANDIDATES]
+        log.info(
+            "[GROUND] Stage 2 Planner returned %d text reference(s)",
+            len(references),
+        )
+        return references
 
     except Exception as e:
         log.warning("[GROUND] Stage 2 Planner failed: %s", e)
         return []
+
+
+def validate_grounding(
+    img: Image.Image,
+    instruction: str,
+    box: PixelBox,
+) -> GroundingValidation | None:
+    """Use the paper's result-checking role on a red-box annotated crop."""
+    annotated = img.copy()
+    ImageDraw.Draw(annotated).rectangle(
+        (box.x1, box.y1, box.x2, box.y2),
+        outline="red",
+        width=5,
+    )
+    prompt = (
+        "A red box marks one element in this cropped GUI screenshot. Determine whether it "
+        "matches the requested target. Return only JSON with:\n"
+        "- result: is_target, target_elsewhere, or target_not_found\n"
+        "- new_instruction: a clearer target description when the target exists, otherwise null\n\n"
+        "Use is_target when the red box is correct. Use target_elsewhere when the marked "
+        "element is wrong but the target is visible elsewhere in this crop. Use "
+        "target_not_found when the target is not visible in this crop.\n\n"
+        f"Instruction: {instruction}"
+    )
+    try:
+        raw = invoke_with_image(
+            planner_llm,
+            prompt,
+            annotated,
+            "Stage 2 Result Checker",
+        )
+        decision = GroundingValidation.model_validate(_parse_json(raw))
+        log.info("[GROUND] Stage 2 validation=%s", decision.result)
+        return decision
+    except Exception as exc:
+        log.warning("[GROUND] Stage 2 validation failed: %s", exc)
+        return None
 
 
 # ── NMS + Centrality Scoring (ScreenSeekeR paper §4B) ───────────────────────────
@@ -243,49 +296,98 @@ def _stage1_reground(img: Image.Image, instruction: str) -> GroundingResult | No
 
 # ── Stage 2: bounded ScreenSeekeR fallback ──────────────────────────────────────
 
+def _direct_ground_and_validate(
+    img: Image.Image,
+    instruction: str,
+    viewport: PixelBox,
+    depth: int,
+) -> tuple[PixelBox, int] | None:
+    """Ground the actual target on a terminal crop and validate the result."""
+    box = ground_region(img, instruction, f"Stage 2 Final Grounder (depth {depth})")
+    if box is None:
+        return None
+
+    decision = validate_grounding(img, instruction, box)
+    if decision is None or decision.result == "target_not_found":
+        return None
+    if decision.result == "target_elsewhere":
+        clearer_instruction = (decision.new_instruction or "").strip()
+        if not clearer_instruction:
+            return None
+        log.info("[GROUND] Stage 2 re-grounding with validator clarification")
+        box = ground_region(
+            img,
+            clearer_instruction,
+            f"Stage 2 Corrected Grounder (depth {depth})",
+        )
+        if box is None:
+            return None
+
+    return _remap_to_global(box, viewport), depth
+
+
 def _screen_seeker_search(
     img: Image.Image,
     instruction: str,
     viewport: PixelBox,
     depth: int,
 ) -> tuple[PixelBox, int] | None:
-    """Recursively narrow planner candidates within strict depth and count limits."""
+    """Alternate text planning and region grounding until direct grounding is safe."""
     img_w, img_h = img.size
     if depth >= SCREEN_SEEKER_MAX_DEPTH or max(img.size) <= DIRECT_GROUNDING_SIZE:
-        box = ground_region(img, instruction, f"Stage 2 Direct Grounder (depth {depth})")
-        return (_remap_to_global(box, viewport), depth) if box is not None else None
+        log.info(
+            "[GROUND] Stage 2 terminal crop | depth=%d | size=%dx%d",
+            depth,
+            img_w,
+            img_h,
+        )
+        return _direct_ground_and_validate(img, instruction, viewport, depth)
 
-    candidates = planner_infer(img, instruction, f"Stage 2 Planner (depth {depth})")
+    references = planner_infer(img, instruction, f"Stage 2 Planner (depth {depth})")
+    if not references:
+        return None
+
+    candidates: list[PlannerCandidate] = []
+    for index, reference in enumerate(references, start=1):
+        log.info(
+            "[GROUND] Stage 2 depth %d grounding %s %d/%d: %s",
+            depth,
+            reference.kind,
+            index,
+            len(references),
+            reference.description,
+        )
+        region_box = ground_region(
+            img,
+            reference.description,
+            f"Stage 2 Region Grounder ({index}/{len(references)})",
+        )
+        if region_box is not None:
+            candidates.append(
+                PlannerCandidate(
+                    kind=reference.kind,
+                    description=reference.description,
+                    box=region_box,
+                )
+            )
+
     if not candidates:
         return None
 
-    grounded: list[tuple[PlannerCandidate, PixelBox]] = []
-    for index, candidate in enumerate(candidates, start=1):
-        patch = candidate.box.dilate(DILATION_PX, img_w, img_h)
-        log.info(
-            "[GROUND] Stage 2 depth %d candidate %d/%d: %s",
-            depth,
-            index,
-            len(candidates),
-            candidate.description,
-        )
-        vote = ground_region(
-            _crop(img, patch),
-            instruction,
-            f"Stage 2 Candidate Grounder ({index}/{len(candidates)})",
-        )
-        if vote is not None:
-            grounded.append((candidate, _remap_to_global(vote, patch)))
-
-    if not grounded:
-        return None
-
-    votes = [vote for _, vote in grounded]
-    scored = _score_candidates([candidate for candidate, _ in grounded], votes)
+    votes = [candidate.box for candidate in candidates]
+    scored = _score_candidates(candidates, votes)
     ranked = _nms(scored, NMS_IOU_THRESHOLD)
 
     for candidate in ranked:
         search_box = candidate.box.dilate(DILATION_PX, img_w, img_h)
+        log.info(
+            "[GROUND] Stage 2 dynamic crop from %s '%s' | box=%s | size=%dx%d",
+            candidate.kind,
+            candidate.description,
+            search_box.model_dump(),
+            search_box.width(),
+            search_box.height(),
+        )
         child_viewport = _remap_to_global(search_box, viewport)
         result = _screen_seeker_search(
             _crop(img, search_box),
@@ -375,7 +477,7 @@ def locate_icon(img: Image.Image, instruction: str) -> GroundingResult | None:
 
     Stages:
       1. ReGround   — fast single-pass crop + re-ground
-      2. ScreenSeekeR — bounded planner-guided candidate search
+      2. ScreenSeekeR — text planning + dynamically grounded region crops
       3. Grid Sweep — brute-force quadrant scan
 
     Returns GroundingResult with absolute screen coordinates, or None if all fail.

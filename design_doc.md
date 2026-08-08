@@ -45,7 +45,9 @@ This path uses two LLM calls. The second, zoomed call resolves details lost when
 
 ### ScreenSeekeR
 
-If ReGround fails, a planner proposes up to three likely regions. Grounding votes score those candidates by their centrality, and NMS removes strong overlap. The highest-ranked candidates are searched recursively. Search stops at the `SCREEN_SEEKER_MAX_DEPTH` configured in `.env` (default `2`) or when a crop is at most 1280 pixels on its longest side, where direct grounding is used.
+If ReGround fails, the Planner returns text-only `<element>`, `<area>`, and `<neighbor>` references. It never returns coordinates. The same Grounder used by ReGround resolves each reference into a box, and that model-sized box—plus small padding—becomes the next dynamic crop. Grounding votes score candidate regions by centrality, and NMS removes strong overlap.
+
+The Planner and Grounder alternate recursively on progressively smaller images. Search stops at the `SCREEN_SEEKER_MAX_DEPTH` configured in `.env` (default `2`) or when a crop is at most 1280 pixels on its longest side. The Grounder then targets the original icon instruction, and the Planner checks the red-box result as `is_target`, `target_elsewhere`, or `target_not_found`.
 
 Every nested result is remapped through its parent viewport to the original screenshot. Strict candidate and depth limits bound API latency.
 
@@ -74,7 +76,7 @@ The exact handle avoids false positives from old, hidden, or similarly titled wi
 
 ## 5. Validation and recovery
 
-A separate grounding-validator LLM is intentionally omitted from the normal path. ReGround already makes two grounding decisions, and the full task has a stronger real-world check: the expected Notepad window must appear after the click.
+ReGround intentionally has no validator call: it already makes two grounding decisions and remains the fast path. The paper's Planner result check runs only for ScreenSeekeR's terminal direct grounding. The full task also checks whether the expected Notepad window actually opens.
 
 Normal validation is deterministic:
 
@@ -112,7 +114,7 @@ Unexpected-popup recovery is failure-only. After deterministic retries fail, one
 
 ## 8. Verification
 
-Automated tests cover coordinate conversion, ReGround call count, recursive ScreenSeekeR remapping, quadrant remapping, local post limits, fresh re-grounding after launch failure, paste retry, exact Save As path, and exact-handle close.
+Automated tests cover coordinate conversion, ReGround call count, text-only planning, Planner/Grounder routing, ScreenSeekeR validation and recursive remapping, quadrant remapping, local post limits, fresh re-grounding after launch failure, paste retry, exact Save As path, and exact-handle close.
 
 Manual acceptance proceeds with `POST_LIMIT=1`, then 3, then 10. Required grounding evidence is captured with the target icon in the top-left, centre, and bottom-right areas.
 

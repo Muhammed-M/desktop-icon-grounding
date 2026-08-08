@@ -112,10 +112,23 @@ class GroundingResult(BaseModel):
 
 
 class PlannerCandidate(BaseModel):
-    """A single region candidate returned by the Planner step."""
-    description: str          # human-readable area description
-    box: PixelBox             # resolved pixel box (may be approximate)
+    """A planner reference after the Grounder resolves it to a region box."""
+    kind: Literal["element", "area", "neighbor"]
+    description: str
+    box: PixelBox
     score: float = Field(0.0, ge=0.0)
+
+
+class PlannerReference(BaseModel):
+    """One text-only tagged reference returned by the ScreenSeekeR planner."""
+    kind: Literal["element", "area", "neighbor"]
+    description: str = Field(..., min_length=1)
+
+
+class GroundingValidation(BaseModel):
+    """Planner decision for a final ScreenSeekeR grounding box."""
+    result: Literal["is_target", "target_elsewhere", "target_not_found"]
+    new_instruction: str | None = None
 
 
 # ── API / Data ──────────────────────────────────────────────────────────────────

@@ -8,13 +8,14 @@ from PIL import Image
 from src.actions import minimize_all_windows
 from src.data_source import load_posts
 from src.grounding import (
-    ground_region,
-    planner_infer,
     _screen_seeker_search,
     _stage1_reground,
     _stage3_grid_sweep,
+    ground_region,
+    planner_infer,
+    validate_grounding,
 )
-from src.schemas import BoundingBox, PixelBox, PlannerCandidate
+from src.schemas import BoundingBox, GroundingValidation, PixelBox, PlannerReference
 
 
 class GroundingTests(unittest.TestCase):
@@ -43,13 +44,30 @@ class GroundingTests(unittest.TestCase):
     @patch("src.grounding.invoke_with_image")
     def test_planning_calls_the_planner_model(self, invoke_with_image) -> None:
         invoke_with_image.return_value = (
-            '{"candidates": [{"description": "area", '
-            '"box_2d": [100, 200, 300, 400]}]}'
+            "The target is in the <area>upper-left desktop shortcut grid</area>."
         )
         with patch("src.grounding.planner_llm", object()) as planner:
-            candidates = planner_infer(Image.new("RGB", (1000, 1000)), "target")
+            references = planner_infer(Image.new("RGB", (1000, 1000)), "target")
 
-        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            references,
+            [PlannerReference(kind="area", description="upper-left desktop shortcut grid")],
+        )
+        self.assertIs(invoke_with_image.call_args.args[0], planner)
+
+    @patch("src.grounding.invoke_with_image")
+    def test_stage2_validator_uses_the_planner_model(self, invoke_with_image) -> None:
+        invoke_with_image.return_value = (
+            '{"result": "is_target", "new_instruction": null}'
+        )
+        with patch("src.grounding.planner_llm", object()) as planner:
+            decision = validate_grounding(
+                Image.new("RGB", (300, 300)),
+                "target",
+                PixelBox(x1=10, y1=10, x2=30, y2=30),
+            )
+
+        self.assertEqual(decision, GroundingValidation(result="is_target"))
         self.assertIs(invoke_with_image.call_args.args[0], planner)
 
     @patch("src.grounding.ground_region")
@@ -64,16 +82,22 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(result.stage, "reground")
 
     @patch("src.grounding.ground_region")
+    @patch(
+        "src.grounding.validate_grounding",
+        return_value=GroundingValidation(result="is_target"),
+    )
     @patch("src.grounding.planner_infer")
-    def test_screen_seeker_remaps_recursive_crop(self, planner_infer, ground_region) -> None:
+    def test_screen_seeker_remaps_recursive_crop(
+        self,
+        planner_infer,
+        _validate,
+        ground_region,
+    ) -> None:
         planner_infer.return_value = [
-            PlannerCandidate(
-                description="candidate",
-                box=PixelBox(x1=100, y1=100, x2=1100, y2=900),
-            )
+            PlannerReference(kind="area", description="upper-left icon grid")
         ]
         ground_region.side_effect = [
-            PixelBox(x1=10, y1=10, x2=30, y2=30),
+            PixelBox(x1=100, y1=100, x2=1100, y2=900),
             PixelBox(x1=50, y1=60, x2=100, y2=120),
         ]
         image = Image.new("RGB", (1920, 1080))
@@ -85,6 +109,44 @@ class GroundingTests(unittest.TestCase):
         box, depth = found
         self.assertEqual(box, PixelBox(x1=130, y1=140, x2=180, y2=200))
         self.assertEqual(depth, 1)
+        self.assertEqual(ground_region.call_args_list[0].args[1], "upper-left icon grid")
+        self.assertEqual(ground_region.call_args_list[1].args[1], "target")
+
+    @patch("src.grounding.ground_region")
+    @patch(
+        "src.grounding.validate_grounding",
+        return_value=GroundingValidation(result="is_target"),
+    )
+    @patch("src.grounding.planner_infer")
+    def test_screen_seeker_alternates_planner_and_grounder_across_depths(
+        self,
+        planner_infer,
+        _validate,
+        ground_region,
+    ) -> None:
+        planner_infer.side_effect = [
+            [PlannerReference(kind="area", description="desktop icon area")],
+            [PlannerReference(kind="area", description="right-side icon group")],
+        ]
+        ground_region.side_effect = [
+            PixelBox(x1=100, y1=50, x2=1800, y2=1000),
+            PixelBox(x1=800, y1=100, x2=1600, y2=800),
+            PixelBox(x1=100, y1=200, x2=140, y2=240),
+        ]
+        image = Image.new("RGB", (1920, 1080))
+        viewport = PixelBox(x1=0, y1=0, x2=1920, y2=1080)
+
+        found = _screen_seeker_search(image, "target icon", viewport, depth=0)
+
+        self.assertEqual(
+            found,
+            (PixelBox(x1=960, y1=310, x2=1000, y2=350), 2),
+        )
+        self.assertEqual(planner_infer.call_count, 2)
+        self.assertEqual(
+            [call.args[1] for call in ground_region.call_args_list],
+            ["desktop icon area", "right-side icon group", "target icon"],
+        )
 
     @patch("src.grounding.ground_region")
     def test_grid_sweep_remaps_bottom_right_quadrant(self, ground_region) -> None:
