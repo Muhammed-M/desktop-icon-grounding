@@ -16,6 +16,7 @@ import logging
 import math
 import re
 import time
+from collections.abc import Callable
 
 from PIL import Image, ImageDraw
 
@@ -38,6 +39,7 @@ from .schemas import (
 log = logging.getLogger(__name__)
 MAX_SCREEN_SEEKER_REFERENCES = 6
 DIRECT_GROUNDING_SIZE = 1280
+PlannerOutputHandler = Callable[[str, str], None]
 PLANNER_TAG_PATTERN = re.compile(
     r"<(element|area|neighbor)>\s*(.*?)\s*</\1>",
     flags=re.IGNORECASE | re.DOTALL,
@@ -132,6 +134,7 @@ def planner_infer(
     img: Image.Image,
     instruction: str,
     role: str = "Stage 2 Planner",
+    planner_output_handler: PlannerOutputHandler | None = None,
 ) -> list[PlannerReference]:
     """Ask the Planner for text-only UI references, never coordinates."""
     prompt = (
@@ -151,11 +154,17 @@ def planner_infer(
 
     try:
         raw = invoke_with_image(planner_llm, prompt, img, role)
+        if planner_output_handler is not None:
+            try:
+                planner_output_handler(role, raw)
+            except Exception as exc:
+                log.warning("[GROUND] Could not record Planner output: %s", exc)
+
         if "no target" in raw.lower():
             log.info("[GROUND] Stage 2 Planner reported no target")
             return []
 
-        references: list[PlannerReference] = []
+        parsed_references: list[PlannerReference] = []
         seen: set[tuple[str, str]] = set()
         for kind, description in PLANNER_TAG_PATTERN.findall(raw):
             clean_description = " ".join(description.split()).strip()
@@ -163,15 +172,18 @@ def planner_infer(
             if not clean_description or key in seen:
                 continue
             seen.add(key)
-            references.append(
+            parsed_references.append(
                 PlannerReference(kind=kind.lower(), description=clean_description)
             )
-            if len(references) >= MAX_SCREEN_SEEKER_REFERENCES:
-                break
+
+        references = parsed_references[:MAX_SCREEN_SEEKER_REFERENCES]
 
         log.info(
-            "[GROUND] Stage 2 Planner returned %d text reference(s)",
+            "[GROUND] Stage 2 Planner parsed %d unique reference(s); "
+            "using first %d (limit=%d)",
+            len(parsed_references),
             len(references),
+            MAX_SCREEN_SEEKER_REFERENCES,
         )
         return references
 
@@ -331,6 +343,7 @@ def _screen_seeker_search(
     instruction: str,
     viewport: PixelBox,
     depth: int,
+    planner_output_handler: PlannerOutputHandler | None = None,
 ) -> tuple[PixelBox, int] | None:
     """Alternate text planning and region grounding until direct grounding is safe."""
     img_w, img_h = img.size
@@ -343,7 +356,12 @@ def _screen_seeker_search(
         )
         return _direct_ground_and_validate(img, instruction, viewport, depth)
 
-    references = planner_infer(img, instruction, f"Stage 2 Planner (depth {depth})")
+    references = planner_infer(
+        img,
+        instruction,
+        f"Stage 2 Planner (depth {depth})",
+        planner_output_handler,
+    )
     if not references:
         return None
 
@@ -394,18 +412,29 @@ def _screen_seeker_search(
             instruction,
             child_viewport,
             depth + 1,
+            planner_output_handler,
         )
         if result is not None:
             return result
     return None
 
 
-def _stage2_screen_seeker(img: Image.Image, instruction: str) -> GroundingResult | None:
+def _stage2_screen_seeker(
+    img: Image.Image,
+    instruction: str,
+    planner_output_handler: PlannerOutputHandler | None = None,
+) -> GroundingResult | None:
     """Run bounded recursive ScreenSeekeR and return full-screen coordinates."""
     started = time.perf_counter()
     log.info("[GROUND] Stage 2/3 ScreenSeekeR started")
     viewport = PixelBox(x1=0, y1=0, x2=img.width, y2=img.height)
-    found = _screen_seeker_search(img, instruction, viewport, depth=0)
+    found = _screen_seeker_search(
+        img,
+        instruction,
+        viewport,
+        depth=0,
+        planner_output_handler=planner_output_handler,
+    )
     if found is None:
         log.info("[GROUND] Stage 2 failed: bounded search found no target")
         return None
@@ -471,7 +500,11 @@ def _stage3_grid_sweep(img: Image.Image, instruction: str) -> GroundingResult | 
 
 # ── Public API ───────────────────────────────────────────────────────────────────
 
-def locate_icon(img: Image.Image, instruction: str) -> GroundingResult | None:
+def locate_icon(
+    img: Image.Image,
+    instruction: str,
+    planner_output_handler: PlannerOutputHandler | None = None,
+) -> GroundingResult | None:
     """
     Main entry point. Attempts to locate an on-screen element matching `instruction`.
 
@@ -491,7 +524,7 @@ def locate_icon(img: Image.Image, instruction: str) -> GroundingResult | None:
 
     log.info("[GROUND] Moving to Stage 2")
 
-    result = _stage2_screen_seeker(img, instruction)
+    result = _stage2_screen_seeker(img, instruction, planner_output_handler)
     if result:
         return result
 

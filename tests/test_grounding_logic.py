@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -43,17 +43,35 @@ class GroundingTests(unittest.TestCase):
 
     @patch("src.grounding.invoke_with_image")
     def test_planning_calls_the_planner_model(self, invoke_with_image) -> None:
-        invoke_with_image.return_value = (
+        raw_output = (
             "The target is in the <area>upper-left desktop shortcut grid</area>."
         )
+        invoke_with_image.return_value = raw_output
+        output_handler = Mock()
         with patch("src.grounding.planner_llm", object()) as planner:
-            references = planner_infer(Image.new("RGB", (1000, 1000)), "target")
+            references = planner_infer(
+                Image.new("RGB", (1000, 1000)),
+                "target",
+                planner_output_handler=output_handler,
+            )
 
         self.assertEqual(
             references,
             [PlannerReference(kind="area", description="upper-left desktop shortcut grid")],
         )
         self.assertIs(invoke_with_image.call_args.args[0], planner)
+        output_handler.assert_called_once_with("Stage 2 Planner", raw_output)
+
+    @patch("src.grounding.invoke_with_image")
+    def test_planner_uses_only_first_six_references(self, invoke_with_image) -> None:
+        invoke_with_image.return_value = " ".join(
+            f"<element>item {index}</element>" for index in range(8)
+        )
+
+        references = planner_infer(Image.new("RGB", (1000, 1000)), "target")
+
+        self.assertEqual(len(references), 6)
+        self.assertEqual(references[-1].description, "item 5")
 
     @patch("src.grounding.invoke_with_image")
     def test_stage2_validator_uses_the_planner_model(self, invoke_with_image) -> None:
