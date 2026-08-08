@@ -19,7 +19,7 @@ from typing import TypedDict
 
 from .actions import double_click, hotkey, press, replace_text, show_desktop, type_text
 from .annotate import save_annotation
-from .app_state import focus_window, wait_for_window, wait_for_window_to_close
+from .app_state import close_window, focus_window, wait_for_window, wait_for_window_to_close
 from .capture import take_screenshot
 from .config import EVIDENCE_DIR, LOGS_DIR
 from .data_source import load_posts
@@ -209,8 +209,7 @@ def node_close_notepad(state: State) -> State:
 
     if state["grounding_result"] is None:
         press("esc")
-    focus_window(NOTEPAD_WINDOW_TITLE)
-    hotkey("alt", "f4")
+    close_window(NOTEPAD_WINDOW_TITLE)
 
     if state["grounding_result"] is None:
         time.sleep(0.3)
@@ -219,9 +218,9 @@ def node_close_notepad(state: State) -> State:
 
     closed = wait_for_window_to_close(NOTEPAD_WINDOW_TITLE, timeout=1.5)
     if not closed:
-        log.warning("[APP] Notepad still open; retrying Alt+F4 once")
+        log.warning("[APP] Notepad still open; sending one more direct close request")
         press("esc")
-        hotkey("alt", "f4")
+        close_window(NOTEPAD_WINDOW_TITLE)
         if state["grounding_result"] is None:
             time.sleep(0.3)
             press("right")

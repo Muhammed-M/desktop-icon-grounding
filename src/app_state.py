@@ -40,6 +40,8 @@ def wait_for_window_to_close(title_substring: str, timeout: float = 2.0) -> bool
             log.info("[WINDOW] '%s' closed", title_substring)
             return True
         time.sleep(0.2)
+    remaining = [window.title for window in gw.getWindowsWithTitle(title_substring)]
+    log.warning("[WINDOW] '%s' still open: %s", title_substring, remaining)
     return False
 
 
@@ -49,13 +51,34 @@ def focus_window(title_substring: str) -> bool:
     if not windows:
         return False
 
+
+def close_window(title_substring: str) -> bool:
+    """Send a close request directly to the largest matching window."""
+    windows = gw.getWindowsWithTitle(title_substring)
+    if not windows:
+        log.info("[WINDOW] '%s' is already closed", title_substring)
+        return True
+
+    window = max(windows, key=lambda item: item.width * item.height)
+    try:
+        log.info("[WINDOW] Closing '%s' directly", window.title)
+        window.close()
+        return True
+    except Exception as exc:
+        log.warning("[WINDOW] Could not close '%s': %s", window.title, exc)
+        return False
+
     window = windows[-1]
     try:
         if window.isMinimized:
             window.restore()
         window.activate()
         time.sleep(0.2)
-        return True
+        active = gw.getActiveWindow()
+        focused = active is not None and active._hWnd == window._hWnd
+        if not focused:
+            log.warning("[WINDOW] Windows did not give focus to '%s'", window.title)
+        return focused
     except Exception as exc:
         log.warning("[WINDOW] Could not focus '%s': %s", title_substring, exc)
         return False
