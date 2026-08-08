@@ -1,121 +1,128 @@
-# Design Document: Vision-Based Desktop Automation
 
-## 1. Objective
 
-The system finds a Windows desktop icon from a natural-language instruction without hardcoded coordinates or reference templates. The take-home workflow uses this generic grounder to launch Notepad and create post files, while `test_grounding.py` can test any desktop icon independently.
+## 1. Goal and scope
 
-Assumptions:
+The system accepts a natural-language instruction, such as “Notepad desktop icon,” and locates the requested target on a Windows desktop. It returns a bounding box and centre point that can be used for mouse interaction. The target must be found from the current screenshot rather than from hardcoded coordinates, a stored icon image, or a fixed desktop layout.
 
-- Windows 10/11 at 1920×1080;
-- a Notepad shortcut exists on the desktop;
-- the Gemini API is available;
-- the user starts the full task with a Notepad icon instruction;
-- posts are embedded locally and require no network fetch.
+The grounding component is intentionally generic. It should work for other visible icons, files, shortcuts, and controls even when their exact image or text is not known in advance. The take-home workflow uses this component to open Notepad repeatedly and save post content as text files.
 
-## 2. Architecture
+The main design goals are:
+
+- remain accurate when the target moves around the screen;
+- handle small icons in a visually busy desktop;
+- separate visual reasoning from task-specific automation;
+- validate normal actions with Windows state instead of additional LLM calls;
+- use bounded fallbacks so failures do not create unlimited latency;
+- produce useful evidence and logs for debugging and interview review.
+
+## 3. High-level design
+
+The system is divided into a generic grounding layer and a Notepad-specific action layer.
 
 ```text
-CLI instruction
-      ↓
-desktop_grounding: Win+M → screenshot → locate_icon
-      ↓
-grounding: ReGround → ScreenSeekeR → Grid Sweep
-      ↓
-orchestrator: open → verify → paste → save → close → repeat
+Natural-language instruction
+            |
+            v
+Desktop preparation: Win+M twice
+            |
+            v
+Fresh screenshot
+            |
+            v
+Grounding pipeline
+ReGround -> ScreenSeekeR -> Grid Sweep
+            |
+     box + centre point
+            |
+     +------+------------------+
+     |                         |
+Standalone test          Notepad controller
+annotate and click       open, paste, save, close
+                               |
+                               v
+                    Windows state validation
+                               |
+                               v
+                     Evidence and run summary
 ```
 
-Grounding is isolated from Notepad logic. Both `main.py` and `test_grounding.py` use the same desktop-grounding service, which prevents the standalone test from drifting away from the production flow.
 
-The planner and grounder use separate LangChain model instances configured by `PLANNER_MODEL` and `GROUNDER_MODEL`. They may use the same model name, but can be tuned independently.
 
-## 3. Grounding strategy
+## 4. Grounding strategy
 
-Desktop icons are small relative to a full HD screenshot. The design follows the ScreenSpot-Pro finding that reducing the visual search area improves grounding accuracy.
+Desktop icons occupy only a small part of a full-HD screenshot. A single model call on the full image may miss the target because the image is downscaled and contains many distractors. The grounding strategy therefore follows the ReGround and ScreenSeekeR ideas from the [ScreenSpot-Pro paper](https://arxiv.org/pdf/2504.07981), using progressively smaller visual regions when needed.
 
-### ReGround
+There are two visual roles:
 
-ReGround is the normal fast path:
+- **Planner:** examines an image and describes likely locations using text. It may name an exact element, a broader area, or a nearby landmark. It never returns coordinates.
+- **Grounder:** receives an image and a text description and returns a bounding box for whatever the description refers to. The same Grounder is used for icons and for broader regions.
 
-1. Ground the instruction on the full screenshot.
-2. Centre a configurable crop around the rough prediction.
-3. Ground the same instruction inside the crop.
-4. Remap the precise crop box to full-screen pixels.
+Model boxes are converted into validated pixel coordinates. Empty, malformed, reversed, or out-of-bounds results are rejected rather than converted into guessed click points.
 
-This path uses two LLM calls. The second, zoomed call resolves details lost when the full screen is downsampled.
+### 4.1 Stage 1: ReGround
 
-### ScreenSeekeR
+ReGround is the normal fast path.
 
-If ReGround fails, the Planner returns text-only `<element>`, `<area>`, and `<neighbor>` references. It never returns coordinates. The same Grounder used by ReGround resolves each reference into a box, and that model-sized box—plus small padding—becomes the next dynamic crop. Grounding votes score candidate regions by centrality, and NMS removes strong overlap.
+1. The Grounder searches the complete screenshot for the requested target.
+2. A fixed-size crop is centred on the rough prediction.
+3. The Grounder searches the crop for the same target again.
+4. The precise crop-relative box is mapped back to the complete screenshot.
 
-The Planner and Grounder alternate recursively on progressively smaller images. Search stops at the `SCREEN_SEEKER_MAX_DEPTH` configured in `.env` (default `2`) or when a crop is at most 1280 pixels on its longest side. The Grounder then targets the original icon instruction, and the Planner checks the red-box result as `is_target`, `target_elsewhere`, or `target_not_found`.
+The second call gives the model a clearer view of a small icon without most desktop distractions. A successful attempt requires two LLM calls and returns immediately. If either call reports that the target is missing, the system moves to ScreenSeekeR.
 
-Every nested result is remapped through its parent viewport to the original screenshot. Strict candidate and depth limits bound API latency.
+### 4.2 Stage 2: ScreenSeekeR
 
-### Grid Sweep
+ScreenSeekeR is the reasoning-based fallback.
 
-The final project-specific fallback divides the screenshot into four quadrants and grounds each sequentially. The first match is remapped to full-screen pixels. If every quadrant fails, grounding returns `None` rather than guessing.
+The Planner first returns text references wrapped as an exact `<element>`, a broader `<area>`, or a nearby `<neighbor>`. References are ordered by usefulness and limited to a fixed maximum. The Grounder then resolves each description into a box. These boxes act as grounding votes: candidates are scored by how centrally the votes support them, and strong overlaps are removed.
 
-## 4. Desktop and action flow
+The best remaining box is expanded with a small margin and becomes the next crop. Unlike ReGround, this crop is not a fixed size; it is determined by the region described by the Planner and located by the Grounder. Planner and Grounder calls alternate on progressively smaller crops until the image is small enough or the configured maximum depth is reached.
 
-Win+M is pressed twice before every screenshot and after every cleaned iteration. Unlike Win+D, repeated Win+M presses do not restore minimized windows.
+At the terminal crop, the Grounder searches for the original target itself. The predicted box is drawn in red and passed to the Planner’s result checker. The checker returns one of three outcomes:
 
-For each post:
+- `is_target`: accept the box;
+- `target_elsewhere`: use the clearer description to re-ground once;
+- `target_not_found`: reject this search path.
 
-1. Capture a fresh desktop screenshot and ground Notepad.
-2. Record existing top-level window handles.
-3. Double-click the grounded centre.
-4. Confirm that a new Notepad window handle appeared.
-5. If opening fails, close unexpected new windows, minimize again, capture again, and re-run all grounding stages. Two retries are allowed.
-6. Focus the exact Notepad handle and verify the foreground handle.
-7. Paste through the clipboard and verify by copying the editor content back.
-8. Open Save As, paste the full output path, and confirm a non-empty file exists.
-9. Close the exact Notepad handle directly and confirm it disappeared.
-10. Minimize all windows and continue.
+All crop offsets are accumulated so the final result is mapped correctly to the original screenshot. Candidate count and recursion depth are bounded to control cost and latency.
 
-The exact handle avoids false positives from old, hidden, or similarly titled windows. A cleanup failure aborts the run because continuing with an old Notepad window would make later checks unreliable.
+### 4.3 Stage 3: Grid Sweep
 
-## 5. Validation and recovery
+Grid Sweep is a simple project-specific final fallback. It divides the screenshot into four quadrants and asks the Grounder to find the original target in each quadrant. The first valid result is remapped to full-screen coordinates. If all four quadrants fail, the pipeline returns no result rather than clicking an uncertain location.
 
-ReGround intentionally has no validator call: it already makes two grounding decisions and remains the fast path. The paper's Planner result check runs only for ScreenSeekeR's terminal direct grounding. The full task also checks whether the expected Notepad window actually opens.
+## 5. Notepad automation flow
 
-Normal validation is deterministic:
+Before automation begins, the output and evidence directories are created and the configured number of local posts is validated.
 
-| Step | Check |
+For every post, the controller performs the following sequence:
+
+1. Press `Win+M` twice and capture a fresh desktop screenshot.
+2. Run the complete grounding pipeline for the Notepad shortcut.
+3. Record the current top-level Windows handles.
+4. Double-click the grounded centre point.
+5. Confirm that a new Notepad window appeared and store its exact handle.
+6. Focus that handle, paste the formatted post, and verify the editor content through a clipboard round trip.
+7. Open Save As, enter the complete destination path, and confirm that the expected file exists and is not empty.
+8. Close the exact Notepad handle directly and confirm that the handle disappeared.
+9. Press `Win+M` twice before starting the next post.
+
+If Notepad does not open, the controller closes any unexpected new window, prepares the desktop again, captures a new screenshot, and re-runs grounding. Coordinates are never reused between posts or retries because desktop state may have changed.
+
+## 6. Validation and recovery
+
+Normal task validation is deterministic and does not require an LLM:
+
+| Operation | Validation |
 |---|---|
-| Grounding | Schema-valid bounded coordinates |
-| Launch | New Notepad window handle |
-| Focus | Foreground handle equals Notepad handle |
-| Paste | Clipboard round-trip matches expected content |
-| Save | Exact output exists and is non-empty |
-| Close | Exact Notepad handle disappears |
+| Grounding | Valid bounded box and centre point |
+| Launch | A new window with the expected Notepad title appears |
+| Focus | The foreground handle matches the stored handle |
+| Paste | Copied editor content matches the expected text |
+| Save | The exact destination exists and is non-empty |
+| Close | The stored Notepad handle disappears |
 
-Unexpected-popup recovery is failure-only. After deterministic retries fail, one vision call checks for a blocking dialog, the shared grounder locates the described control, and PyAutoGUI clicks it once. This adds no model latency to a successful iteration and cannot loop indefinitely.
+Using exact window handles is safer than relying only on titles or keyboard focus. It prevents an old, hidden, or similarly named window from being mistaken for the application created by the current click. It also allows Notepad to be closed directly without depending on `Alt+F4` reaching the correct window.
 
-## 6. Performance
+Unexpected-popup recovery is failure-only. If a deterministic action and its normal retry fail, a vision model examines the current screen and describes the control that should dismiss or advance the blocking dialog. The shared Grounder locates that control and PyAutoGUI clicks it once. Recovery is limited to one attempt per failed action, so successful runs have no popup-check latency and failures cannot loop indefinitely.
 
-- Successful ReGround: two LLM calls.
-- ScreenSeekeR and Grid Sweep: fallback only.
-- Popup recovery: failure only.
-- Window and save readiness: short polling rather than fixed long sleeps.
-- PyAutoGUI action pause: configurable, normally 0.1 seconds.
-- Every retry count is fixed.
-
-## 7. Failure handling
-
-| Failure | Response |
-|---|---|
-| Invalid query or post limit | Exit before desktop control |
-| Grounding failure | Fresh screenshot retry within open limit |
-| Wrong application opens | Close new window and re-ground |
-| Paste mismatch | Refocus and retry once |
-| Save failure | One popup recovery attempt, then cleanup |
-| Close failure | Direct retry, one recovery, then abort |
-| API failure | Log and continue through bounded grounding fallbacks |
-
-## 8. Verification
-
-Automated tests cover coordinate conversion, ReGround call count, text-only planning, Planner/Grounder routing, ScreenSeekeR validation and recursive remapping, quadrant remapping, local post limits, fresh re-grounding after launch failure, paste retry, exact Save As path, and exact-handle close.
-
-Manual acceptance proceeds with `POST_LIMIT=1`, then 3, then 10. Required grounding evidence is captured with the target icon in the top-left, centre, and bottom-right areas.
-
-The complete implementation checklist lives in `implementation_plan.md`.
+A close failure is treated as fatal. Continuing while an old Notepad window remains open would make new-window detection unreliable for later posts.
