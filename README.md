@@ -30,6 +30,7 @@ ACTION_PAUSE=0.1
 ENABLE_LLM_POPUP_RECOVERY=true
 PLANNER_MODEL=gemini-3.5-flash-lite
 GROUNDER_MODEL=gemini-3.5-flash-lite
+SCREEN_SEEKER_MAX_DEPTH=2
 ```
 
 Posts are loaded directly from `src/data_source.py`. There is no HTTP fetching.

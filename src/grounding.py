@@ -18,13 +18,17 @@ import time
 
 from PIL import Image
 
-from .config import CROP_SIZE, DILATION_PX, NMS_IOU_THRESHOLD
+from .config import (
+    CROP_SIZE,
+    DILATION_PX,
+    NMS_IOU_THRESHOLD,
+    SCREEN_SEEKER_MAX_DEPTH,
+)
 from .llm import grounder_llm, invoke_with_image, planner_llm
 from .schemas import BoundingBox, GroundingResult, PixelBox, PlannerCandidate
 
 log = logging.getLogger(__name__)
 MAX_SCREEN_SEEKER_CANDIDATES = 3
-MAX_SCREEN_SEEKER_DEPTH = 2
 DIRECT_GROUNDING_SIZE = 1280
 
 # ── Helpers ─────────────────────────────────────────────────────────────────────
@@ -247,7 +251,7 @@ def _screen_seeker_search(
 ) -> tuple[PixelBox, int] | None:
     """Recursively narrow planner candidates within strict depth and count limits."""
     img_w, img_h = img.size
-    if depth >= MAX_SCREEN_SEEKER_DEPTH or max(img.size) <= DIRECT_GROUNDING_SIZE:
+    if depth >= SCREEN_SEEKER_MAX_DEPTH or max(img.size) <= DIRECT_GROUNDING_SIZE:
         box = ground_region(img, instruction, f"Stage 2 Direct Grounder (depth {depth})")
         return (_remap_to_global(box, viewport), depth) if box is not None else None
 

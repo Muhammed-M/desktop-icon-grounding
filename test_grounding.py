@@ -10,7 +10,7 @@ import sys
 import time
 from datetime import datetime
 
-from src.actions import right_click
+from src.actions import right_click , click
 from src.config import EVIDENCE_DIR
 from src.desktop_grounding import ground_desktop_icon
 
@@ -54,7 +54,7 @@ def main() -> None:
         time.perf_counter() - started,
     )
     log.info("[TEST] Right-clicking detected location")
-    right_click(result.x, result.y)
+    click(result.x, result.y)
 
 
 if __name__ == "__main__":

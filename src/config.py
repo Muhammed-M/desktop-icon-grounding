@@ -45,6 +45,7 @@ POST_LIMIT = _get_positive_int("POST_LIMIT", 10)
 # Grounding
 CROP_SIZE = _get_positive_int("CROP_SIZE", 640)
 DILATION_PX = _get_positive_int("DILATION_PX", 20)
+SCREEN_SEEKER_MAX_DEPTH = _get_positive_int("SCREEN_SEEKER_MAX_DEPTH", 2)
 NMS_IOU_THRESHOLD = float(os.getenv("NMS_IOU_THRESHOLD", "0.5"))
 if not 0 < NMS_IOU_THRESHOLD <= 1:
     raise ValueError("'NMS_IOU_THRESHOLD' must be greater than 0 and at most 1")

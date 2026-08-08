@@ -45,7 +45,7 @@ This path uses two LLM calls. The second, zoomed call resolves details lost when
 
 ### ScreenSeekeR
 
-If ReGround fails, a planner proposes up to three likely regions. Grounding votes score those candidates by their centrality, and NMS removes strong overlap. The highest-ranked candidates are searched recursively. Search stops at depth two or when a crop is at most 1280 pixels on its longest side, where direct grounding is used.
+If ReGround fails, a planner proposes up to three likely regions. Grounding votes score those candidates by their centrality, and NMS removes strong overlap. The highest-ranked candidates are searched recursively. Search stops at the `SCREEN_SEEKER_MAX_DEPTH` configured in `.env` (default `2`) or when a crop is at most 1280 pixels on its longest side, where direct grounding is used.
 
 Every nested result is remapped through its parent viewport to the original screenshot. Strict candidate and depth limits bound API latency.
 
