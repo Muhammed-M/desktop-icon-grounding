@@ -60,26 +60,18 @@ The final fallback divides the screenshot into four quadrants and asks the Groun
 |---|---|---:|
 | `GEMINI_API_KEY` | Gemini API authentication | Required |
 | `PLANNER_MODEL` | Text-only planning and ScreenSeekeR result checking | `gemini-3.5-flash-lite` |
-| `GROUNDER_MODEL` | Description-to-bounding-box grounding | `gemini-3.5-flash-lite` |
+| `GROUNDER_MODEL` | Description-to-bounding-box grounding | `gemini-3.1-flash-lite` |
 | `POST_LIMIT` | Number of local posts to create | `10` |
 | `CROP_SIZE` | Fixed ReGround crop size in pixels | `640` |
 | `DILATION_PX` | Padding around ScreenSeekeR region crops | `20` |
 | `SCREEN_SEEKER_MAX_DEPTH` | Maximum recursive ScreenSeekeR depth | `2` |
 | `NMS_IOU_THRESHOLD` | Overlap threshold for candidate filtering | `0.5` |
 | `TYPE_METHOD` | Text input method: `clipboard` or `keystrokes` | `clipboard` |
-| `ACTION_PAUSE` | Pause between PyAutoGUI actions | `0.1` |
+| `ACTION_PAUSE` | Pause between PyAutoGUI actions | `0.3` |
 | `WINDOW_TIMEOUT` | Maximum window wait time in seconds | `10` |
 | `ENABLE_LLM_POPUP_RECOVERY` | Enable one failure-only popup recovery attempt | `true` |
-| `EVIDENCE_DIR` | Generated grounding screenshots | `evidence` |
-| `LOGS_DIR` | JSON run summaries | `logs` |
 
-The full task always writes files to:
 
-```text
-%USERPROFILE%\Desktop\tjm-project\post_<id>.txt
-```
-
-For a quick test, use `POST_LIMIT=1`. Use `POST_LIMIT=10` for the complete requested run.
 
 ## Usage
 
@@ -119,60 +111,111 @@ Each recording below has a reserved place for the final description and CLI trac
 
 **Description**
 
-> _Add the test description here._
+> _Giving the agent a simple instruction , Notepad_
 
 **CLI tracking output**
 
 ```text
-Paste the CLI tracking output here.
+19:23:50 | INFO    | [TEST] Grounding-only run | target=<Notepad>
+19:23:50 | INFO    | [DESKTOP] Minimizing all windows with Win+M
+19:23:51 | INFO    | [DESKTOP] Win+M complete (2 presses)
+19:23:51 | INFO    | [DESKTOP] Screenshot captured: 1920x1080
+19:23:51 | INFO    | [GROUND] Target: <Notepad>
+19:23:51 | INFO    | [GROUND] Stage 1/3 ReGround started
+19:23:51 | INFO    | [LLM] Stage 1 Grounder (rough) started | model=gemini-3.1-flash-lite | image=1920x1080
+19:23:51 | INFO    | AFC is enabled with max remote calls: 10.
+19:23:54 | INFO    | [LLM] Stage 1 Grounder (rough) finished in 2.6s
+19:23:54 | INFO    | [GROUND] Stage 1 rough box={'x1': 134, 'y1': 146, 'x2': 201, 'y2': 231}
+19:23:54 | INFO    | [LLM] Stage 1 Grounder (crop) started | model=gemini-3.1-flash-lite | image=640x640
+19:23:54 | INFO    | AFC is enabled with max remote calls: 10.
+19:23:55 | INFO    | [LLM] Stage 1 Grounder (crop) finished in 1.2s
+19:23:55 | INFO    | [GROUND] Stage 1 precise box={'x1': 133, 'y1': 149, 'x2': 202, 'y2': 231}
+19:23:55 | INFO    | [GROUND] Stage 1 succeeded at (167, 190) in 3.7s
+19:23:55 | INFO    | [GROUND] Evidence saved: D:\Interview Tasks\TJM Labs\desktop-icon-grounding\evidence\test_20260808_192350.png
+19:23:55 | INFO    | [TEST] Found at (167, 190) | stage=reground | depth=0 | box={'x1': 133, 'y1': 149, 'x2': 202, 'y2': 231} | duration=5.1s
+19:23:55 | INFO    | [TEST] Clicking detected location
 ```
 
 <video src="./Test%20Videos/Notepad.mp4" controls width="900"></video>
 
 [Open the Notepad recording](<Test Videos/Notepad.mp4>)
 
-### 2. Wi-Fi icon
+### 2. Snake with apple icon
 
 **Description**
 
-> _Add the test description here._
+> _We can ask the agent about an icon by describing it not telling its name directly_
 
 **CLI tracking output**
 
 ```text
-Paste the CLI tracking output here.
-```
-
-<video src="./Test%20Videos/WIFI%20Icon.mp4" controls width="900"></video>
-
-[Open the Wi-Fi recording](<Test Videos/WIFI Icon.mp4>)
-
-### 3. Snake with apple icon
-
-**Description**
-
-> _Add the test description here._
-
-**CLI tracking output**
-
-```text
-Paste the CLI tracking output here.
+19:28:25 | INFO    | [TEST] Grounding-only run | target=snake with apple icon
+19:28:25 | INFO    | [DESKTOP] Minimizing all windows with Win+M
+19:28:26 | INFO    | [DESKTOP] Win+M complete (2 presses)
+19:28:26 | INFO    | [DESKTOP] Screenshot captured: 1920x1080
+19:28:26 | INFO    | [GROUND] Target: snake with apple icon
+19:28:26 | INFO    | [GROUND] Stage 1/3 ReGround started
+19:28:26 | INFO    | [LLM] Stage 1 Grounder (rough) started | model=gemini-3.1-flash-lite | image=1920x1080
+19:28:27 | INFO    | AFC is enabled with max remote calls: 10.
+19:28:29 | INFO    | [LLM] Stage 1 Grounder (rough) finished in 2.4s
+19:28:29 | INFO    | [GROUND] Stage 1 rough box={'x1': 128, 'y1': 7, 'x2': 205, 'y2': 98}
+19:28:29 | INFO    | [LLM] Stage 1 Grounder (crop) started | model=gemini-3.1-flash-lite | image=640x640
+19:28:29 | INFO    | AFC is enabled with max remote calls: 10.
+19:28:30 | INFO    | [LLM] Stage 1 Grounder (crop) finished in 0.9s
+19:28:30 | INFO    | [GROUND] Stage 1 precise box={'x1': 136, 'y1': 7, 'x2': 193, 'y2': 67}
+19:28:30 | INFO    | [GROUND] Stage 1 succeeded at (164, 37) in 3.3s
+19:28:30 | INFO    | [GROUND] Evidence saved: D:\Interview Tasks\TJM Labs\desktop-icon-grounding\evidence\test_20260808_192825.png
+19:28:30 | INFO    | [TEST] Found at (164, 37) | stage=reground | depth=0 | box={'x1': 136, 'y1': 7, 'x2': 193, 'y2': 67} | duration=4.7s
+19:28:30 | INFO    | [TEST] Clicking detected location
 ```
 
 <video src="./Test%20Videos/Snake%20with%20apple%20icon.mp4" controls width="900"></video>
 
 [Open the Snake recording](<Test Videos/Snake with apple icon.mp4>)
 
-### 4. Multiple Excel files
+### 3. Wi-Fi icon
 
 **Description**
 
-> _Add the test description here._
+> _Not just asking the agent about a desktop icon , we can ask it about any icon in the screen of the pc_
 
 **CLI tracking output**
 
 ```text
-Paste the CLI tracking output here.
+19:30:26 | INFO    | [TEST] Grounding-only run | target=wifi icon
+19:30:26 | INFO    | [DESKTOP] Minimizing all windows with Win+M
+19:30:27 | INFO    | [DESKTOP] Win+M complete (2 presses)
+19:30:27 | INFO    | [DESKTOP] Screenshot captured: 1920x1080
+19:30:27 | INFO    | [GROUND] Target: wifi icon
+19:30:27 | INFO    | [GROUND] Stage 1/3 ReGround started
+19:30:27 | INFO    | [LLM] Stage 1 Grounder (rough) started | model=gemini-3.1-flash-lite | image=1920x1080
+19:30:27 | INFO    | AFC is enabled with max remote calls: 10.
+19:30:29 | INFO    | [LLM] Stage 1 Grounder (rough) finished in 2.0s
+19:30:29 | INFO    | [GROUND] Stage 1 rough box={'x1': 1624, 'y1': 1032, 'x2': 1655, 'y2': 1054}
+19:30:29 | INFO    | [LLM] Stage 1 Grounder (crop) started | model=gemini-3.1-flash-lite | image=640x640
+19:30:29 | INFO    | AFC is enabled with max remote calls: 10.
+19:30:30 | INFO    | [LLM] Stage 1 Grounder (crop) finished in 1.3s
+19:30:30 | INFO    | [GROUND] Stage 1 precise box={'x1': 1624, 'y1': 1030, 'x2': 1651, 'y2': 1054}
+19:30:30 | INFO    | [GROUND] Stage 1 succeeded at (1637, 1042) in 3.3s
+19:30:31 | INFO    | [GROUND] Evidence saved: D:\Interview Tasks\TJM Labs\desktop-icon-grounding\evidence\test_20260808_193026.png
+19:30:31 | INFO    | [TEST] Found at (1637, 1042) | stage=reground | depth=0 | box={'x1': 1624, 'y1': 1030, 'x2': 1651, 'y2': 1054} | duration=4.6s
+19:30:31 | INFO    | [TEST] Clicking detected location
+```
+
+<video src="./Test%20Videos/WIFI%20Icon.mp4" controls width="900"></video>
+
+[Open the Wi-Fi recording](<Test Videos/WIFI Icon.mp4>)
+
+### 4. Multiple Excel files
+
+**Description**
+
+> _Asking the agent about a file that has the same icon like others , makes it fallback to stage 2 and planning which icon is the correct one_
+
+**CLI tracking output**
+
+```text
+The tracking of this Test will be found in the file Tracking Log\multiple-excel-files.md
 ```
 
 <video src="./Test%20Videos/Multiple%20Excel%20Files.mp4" controls width="900"></video>
@@ -188,7 +231,7 @@ Paste the CLI tracking output here.
 **CLI tracking output**
 
 ```text
-Paste the CLI tracking output here.
+The tracking of this Test will be found in the file Tracking Log\full-notepad-task.md
 ```
 
 <video src="./Test%20Videos/Full%20Notepad%20Task.mp4" controls width="900"></video>
@@ -233,13 +276,6 @@ Generated files:
 - `logs/run_<timestamp>.json`: completed IDs, skipped IDs, errors, and duration.
 - `Desktop/tjm-project/post_<id>.txt`: final post files.
 
-## Automated tests
-
-```powershell
-uv run python -m unittest discover -s tests -v
-```
-
-The tests mock LLM and desktop operations. They verify coordinate conversion, crop remapping, grounding-stage behavior, bounded Planner references, Win+M preparation, Notepad window handling, paste retry, Save As, direct close, and run summaries without controlling the real desktop.
 
 ## Project structure
 
